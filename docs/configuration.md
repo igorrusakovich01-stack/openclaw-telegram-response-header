@@ -62,3 +62,5 @@ Preferences are private local state in
 `~/.openclaw/telegram-response-header-topics.json`, atomically written
 with file mode 0600. Do not commit that file or its group identifiers to Git.
 The owner-only `/limits` report remains a separate private-chat command.
+
+The M line uses the observed runtime model and reasoning effort (for example `M:gpt**-6.2-sol**-Medium. **Upd** 30.11 13:50`). An unreported effort is `?`. No separate reasoning toggle is required. The model identifier is retained internally; only the OpenAI display prefix is removed. Quota and M blocks are separated by a blank line.
