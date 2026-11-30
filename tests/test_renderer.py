@@ -49,6 +49,27 @@ class RendererTests(unittest.TestCase):
                 self.assertEqual(image.width, 1120)
                 self.assertGreater(image.height, 500)
 
+    def test_short_only_and_mixed_windows_render(self):
+        now = int(time.time() * 1000)
+        def window(label, duration, used):
+            return {"label": label, "durationMs": duration, "usedPercent": used,
+                    "remainingPercent": 100 - used, "resetAt": now + duration // 2}
+        for windows in ([window("5h", 18000000, 40)],
+                        [window("5h", 18000000, 40), window("week", 604800000, 20)]):
+            sample = {"cacheGeneratedAt": now, "complete": False,
+                      "subscriptions": [{"profileId": "openai:example", "plan": "example",
+                                         "windows": windows}], "errors": []}
+            with tempfile.TemporaryDirectory() as directory:
+                source = Path(directory, "cache.json")
+                target = Path(directory, "report.png")
+                source.write_text(json.dumps(sample))
+                subprocess.run([sys.executable, str(RENDERER), str(source), str(target)],
+                               check=True, timeout=40, capture_output=True)
+                with Image.open(target) as image:
+                    self.assertEqual(image.width, 1120)
+                    self.assertEqual(image.height, 805 + len(windows) * 370)
+                    image.verify()
+
     def test_missing_arguments_report_usage(self):
         result = subprocess.run(
             [sys.executable, str(RENDERER)],
