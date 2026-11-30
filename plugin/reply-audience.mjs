@@ -85,8 +85,7 @@ function splitAnswerHeader(text) {
   const header = [];
   while (lines.length && HEADER_LINE.test(lines[0])) {
     header.push(lines.shift());
-    if (header.at(-1).startsWith("M:")) break;
-    if (lines[0] === "" && lines[1]?.startsWith("M:")) lines.shift();
+    if (!header.at(-1).startsWith("M:") && lines[0] === "" && lines[1]?.startsWith("M:")) lines.shift();
   }
   return { header, body: header.length ? lines.join("\n").trimStart() : raw };
 }
