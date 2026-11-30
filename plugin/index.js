@@ -36,6 +36,8 @@ const prefixedRuns = new Map();
 const modelByRun = new Map();
 // Per-session model observations. Never store prompts or response text.
 const modelBySession = new Map();
+const thinkingByRun = new Map();
+const preparedThinking = new Map();
 
 function cleanupMaps(now = Date.now()) {
   for (const [key, ts] of prefixedRuns) {
@@ -51,6 +53,12 @@ function cleanupMaps(now = Date.now()) {
   }
   for (const [key, value] of modelBySession) {
     if (now - value.ts > RUN_RETENTION_MS) modelBySession.delete(key);
+  }
+  for (const [key, value] of thinkingByRun) {
+    if (now - value.ts > RUN_RETENTION_MS) thinkingByRun.delete(key);
+  }
+  for (const [key, value] of preparedThinking) {
+    if (now - value.ts > 5000) preparedThinking.delete(key);
   }
 }
 
@@ -87,23 +95,78 @@ function formatLocalTime(date = new Date(), api) {
   return `${fields.day}.${fields.month} ${fields.hour}:${fields.minute}`;
 }
 
-// Expose a version only when the observed model ID states it explicitly.
-// Avoid inventing versions for aliases or unrecognized providers.
-function observedModelVersion(model) {
-  const found = /(?:^|[/-])(?:gpt-|qwen|gemini-)(\d+(?:\.\d+)+)(?=$|[-/])/iu.exec(String(model));
-  return found?.[1] ?? null;
+function normalizeThinking(value) {
+  if (typeof value !== "string") return "?";
+  const levels = {off:"Off", minimal:"Minimal", low:"Low", medium:"Medium",
+    high:"High", xhigh:"XHigh", max:"Max", ultra:"Ultra", adaptive:"Adaptive"};
+  const key = value.trim().toLowerCase();
+  return Object.hasOwn(levels,key) ? levels[key] : "?";
 }
 
-function modelLineWithVersion(model, timestamp = true, api) {
-  const version = observedModelVersion(model);
-  const suffix = version ? ` · v${version}` : "";
-  return `M:**${model}**${suffix}${timestamp ? ` upd ${formatLocalTime(new Date(), api)}` : ""}`;
+function rememberThinking(event) {
+  if (!event.runId) return;
+  const ref = event.resolvedRef || (event.provider && event.model ? event.provider + "/" + event.model : null);
+  thinkingByRun.set(event.runId,{ref,level:normalizeThinking(event.reasoningEffort),ts:Date.now()});
+}
+
+function thinkingForReply(event, runId, model) {
+  const direct = normalizeThinking(event.usageState?.reasoningEffort);
+  if (direct !== "?") return direct;
+  const saved = runId && thinkingByRun.get(runId);
+  return saved && saved.ref === model && Date.now()-saved.ts >= 0 &&
+    Date.now()-saved.ts <= RUN_RETENTION_MS ? saved.level : "?";
+}
+
+function modelLineWithVersion(model, timestamp = true, api, level = "?") {
+  const name = String(model).replace(/^openai\//u,"");
+  const display = name.startsWith("gpt-") ? "gpt**" + name.slice(3) + "**" : "**" + name + "**";
+  return "M:" + display + "-" + level + "." +
+    (timestamp ? " **Upd** " + formatLocalTime(new Date(),api) : "");
 }
 
 function fallbackModelLineWithVersion(text) {
   const line = compactModelLine(text);
   const model = /^M:\*\*([^*\n]+)\*\*/u.exec(line)?.[1];
-  return model && model !== "?" && model !== "—" ? modelLineWithVersion(model, false) : "";
+  return model && model !== "?" && model !== "—" ? modelLineWithVersion(model,false) : "";
+}
+
+// Retain only the generated model line and routing metadata, never reply bodies.
+// An exact session, short lifetime, single use and run conflict check prevent
+// carrying an effort from a previous or concurrent turn.
+function preparedKey(event,ctx,text) {
+  const a = ctx?.sessionKey, b = event?.sessionKey;
+  if (a && b && a !== b) return null;
+  const session = a ?? b;
+  if (typeof session !== "string" || !session) return null;
+  const raw = String(text ?? "");
+  const body = stripAnswerHeader(raw);
+  if (raw === body) return null;
+  const line = raw.trimStart().split(/\r?\n/u).find(l=>l.startsWith("M:"));
+  if (!line) return null;
+  const canonical = line.replace(/\*\*/gu,"").replace(/\u200b/gu,"").replace(/[ \t]+/gu," ").trim();
+  if (!/^M:\S+-(?:Off|Minimal|Low|Medium|High|XHigh|Max|Ultra|Adaptive|\?)\. Upd \d{2}\.\d{2} \d{2}:\d{2}$/u.test(canonical)) return null;
+  return session + "\u0000" + canonical;
+}
+
+function rememberPrepared(event,ctx,text,runId,model,level) {
+  const key = preparedKey(event,ctx,text);
+  if (!key || !runId || model === "?") return;
+  const old = preparedThinking.get(key);
+  if (old && Date.now()-old.ts <= 5000 && (old.ambiguous || old.runId !== runId)) {
+    preparedThinking.set(key,{ambiguous:true,ts:Date.now()});
+    return;
+  }
+  if (preparedThinking.size >= 2048 && !preparedThinking.has(key)) preparedThinking.delete(preparedThinking.keys().next().value);
+  preparedThinking.set(key,{runId,model,level,ts:Date.now()});
+}
+
+function consumePrepared(event,ctx) {
+  const key = preparedKey(event,ctx,event?.content);
+  const item = key && preparedThinking.get(key);
+  if (!item) return null;
+  if ((ctx?.runId && ctx.runId !== item.runId) || (event?.runId && event.runId !== item.runId)) return null;
+  preparedThinking.delete(key);
+  return !item.ambiguous && Date.now()-item.ts >= 0 && Date.now()-item.ts <= 5000 ? item : null;
 }
 
 const UNKNOWN_QUOTA = "W:**?%** ⬜⬜⬜⬜⬜ ~? ⚪";
@@ -524,10 +587,6 @@ function resolveActualModel(event, runId) {
     return `${remembered.provider}/${remembered.model}`;
   }
 
-  if (typeof usage?.requested === "string" && usage.requested) {
-    return usage.requested;
-  }
-
   return "?";
 }
 
@@ -618,7 +677,7 @@ async function renderTopicReplyHeader({ api, event, ctx, store, modelLine }) {
   // W is a shared, opt-in topic display, not a per-sender entitlement.
   if (scope && settings.w) lines.push(await readUsageHeader(api));
   if (settings.m) { const model = modelLine(); if (model) lines.push(model); }
-  return lines.join("\n");
+  return lines.join("\n\n");
 }
 
 export default definePluginEntry({
@@ -688,6 +747,7 @@ export default definePluginEntry({
     // subsequent fallback attempt overwrites the same session's observation.
     // Only metadata is retained, never the prompt or conversation history.
     api.on("llm_input", (event, ctx) => {
+      if (event.runId) thinkingByRun.delete(event.runId);
       const key = ctx?.sessionKey;
       if (
         typeof key === "string" && key &&
@@ -709,6 +769,7 @@ export default definePluginEntry({
     // OpenClaw requires explicit hooks.allowConversationAccess=true for this
     // hook; the plugin discards all prompt, history and assistant text fields.
     api.on("llm_output", (event, ctx) => {
+      rememberThinking(event);
       const key = ctx?.sessionKey;
       const ref = typeof event.resolvedRef === "string" && event.resolvedRef
         ? event.resolvedRef
@@ -744,11 +805,13 @@ export default definePluginEntry({
         isQuotaReport(content)) return;
       // Provider status/fallback notices are not model-generated answers.
       if (/^\s*↪️\s*Model Fallback/u.test(content)) return;
+      const prepared = consumePrepared(event,ctx);
       const header = await renderTopicReplyHeader({
         api, event, ctx, store: topicHeaderStore,
         modelLine: () => {
-          const observed = resolveSessionModel(ctx, event);
-          return observed !== "?" ? modelLineWithVersion(observed, true, api)
+          const observed = prepared?.model ?? resolveSessionModel(ctx, event);
+          const level = prepared?.level ?? thinkingForReply(event, ctx?.runId ?? event?.runId, observed);
+          return observed !== "?" ? modelLineWithVersion(observed, true, api, level)
             : fallbackModelLineWithVersion(content);
         },
       });
@@ -761,6 +824,7 @@ export default definePluginEntry({
     // model_call_ended hook fires. Capture the active model early; the latest
     // model_call_started event wins if the runtime falls back.
     api.on("model_call_started", (event) => {
+      if (event.runId) thinkingByRun.delete(event.runId);
       if (event.runId && event.provider && event.model) {
         modelByRun.set(event.runId, {
           provider: event.provider,
@@ -843,17 +907,17 @@ export default definePluginEntry({
         return;
       }
 
+      const model = resolveActualModel(event, runId);
+      const level = thinkingForReply(event,runId,model);
       const header = await renderTopicReplyHeader({
         api, event, ctx, store: topicHeaderStore,
-        modelLine: () => {
-          const model = resolveActualModel(event, runId);
-          return model !== "?" ? modelLineWithVersion(model, true, api)
-            : fallbackModelLineWithVersion(event.payload.text);
-        },
+        modelLine: () => model !== "?" ? modelLineWithVersion(model,true,api,level)
+          : fallbackModelLineWithVersion(event.payload.text),
       });
 
       const body = stripAnswerHeader(event.payload.text).trimStart();
       const finalText = header ? header + "\n\n" + body : body;
+      rememberPrepared(event,ctx,finalText,runId,model,level);
       if (finalText === event.payload.text) return;
 
       // Dedupe only when correlation is known. Do not memoize a
