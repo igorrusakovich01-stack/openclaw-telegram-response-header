@@ -77,13 +77,17 @@ export function createReplyAudienceTracker({
 
 // Consume only a contiguous leading header, including the reserved future
 // window namespace. Legacy W/M lines remain accepted for safe replacement.
-const HEADER_LINE = /^(?:W|M):[^\n]*$|^(?:5h|Q\[[a-zA-Z0-9 ._-]+\]):\*\*(?:≈?\d{1,3}%|\?%)\*\*[^\n]*$/u;
+const HEADER_LINE = /^(?:W|M):[^\r\n]*$|^(?:5h|Q\[[a-zA-Z0-9 ._-]+\]):(?:\*\*)?(?:≈?\d{1,3}%|\?%)(?:\*\*)?[^\r\n]*$/u;
 
 function splitAnswerHeader(text) {
   const raw = String(text ?? "");
-  const lines = raw.trimStart().split("\n");
+  const lines = raw.trimStart().split(/\r?\n/u);
   const header = [];
-  while (lines.length && HEADER_LINE.test(lines[0])) header.push(lines.shift());
+  while (lines.length && HEADER_LINE.test(lines[0])) {
+    header.push(lines.shift());
+    if (header.at(-1).startsWith("M:")) break;
+    if (lines[0] === "" && lines[1]?.startsWith("M:")) lines.shift();
+  }
   return { header, body: header.length ? lines.join("\n").trimStart() : raw };
 }
 
