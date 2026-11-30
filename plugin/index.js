@@ -8,7 +8,6 @@ import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import {
   createReplyAudienceTracker,
   stripAnswerHeader,
-  compactModelLine,
 } from "./reply-audience.mjs";
 import {
   DEFAULT_LINES, NO_LINES, createTopicHeaderStore,
@@ -119,15 +118,9 @@ function thinkingForReply(event, runId, model) {
 
 function modelLineWithVersion(model, timestamp = true, api, level = "?") {
   const name = String(model).replace(/^openai\//u,"");
-  const display = name.startsWith("gpt-") ? "gpt**" + name.slice(3) + "**" : "**" + name + "**";
+  const display = name.startsWith("gpt-") ? "gpt**\u200b" + name.slice(3) + "**" : "**" + name + "**";
   return "M:" + display + "-" + level + "." +
     (timestamp ? " **Upd** " + formatLocalTime(new Date(),api) : "");
-}
-
-function fallbackModelLineWithVersion(text) {
-  const line = compactModelLine(text);
-  const model = /^M:\*\*([^*\n]+)\*\*/u.exec(line)?.[1];
-  return model && model !== "?" && model !== "—" ? modelLineWithVersion(model,false) : "";
 }
 
 // Retain only the generated model line and routing metadata, never reply bodies.
@@ -606,7 +599,8 @@ function resolveActualModel(event, runId) {
 // observation from llm_output is the closest available reliable evidence.
 function resolveSessionModel(ctx, event) {
   const sessionKey = ctx?.sessionKey;
-  const runId = ctx?.runId;
+  if (ctx?.runId && event?.runId && ctx.runId !== event.runId) return "?";
+  const runId = ctx?.runId ?? event?.runId;
   let matches = [];
   if (typeof sessionKey === "string" && sessionKey) {
     const observed = modelBySession.get(sessionKey);
@@ -822,8 +816,7 @@ export default definePluginEntry({
         modelLine: () => {
           const observed = prepared?.model ?? resolveSessionModel(ctx, event);
           const level = prepared?.level ?? thinkingForReply(event, ctx?.runId ?? event?.runId, observed);
-          return observed !== "?" ? modelLineWithVersion(observed, true, api, level)
-            : fallbackModelLineWithVersion(content);
+          return observed !== "?" ? modelLineWithVersion(observed, true, api, level) : "";
         },
       });
       const body = stripAnswerHeader(content).trimStart();
@@ -923,8 +916,7 @@ export default definePluginEntry({
       const level = thinkingForReply(event,runId,model);
       const header = await renderTopicReplyHeader({
         api, event, ctx, store: topicHeaderStore,
-        modelLine: () => model !== "?" ? modelLineWithVersion(model,true,api,level)
-          : fallbackModelLineWithVersion(event.payload.text),
+        modelLine: () => model !== "?" ? modelLineWithVersion(model,true,api,level) : "",
       });
 
       const body = stripAnswerHeader(event.payload.text).trimStart();
