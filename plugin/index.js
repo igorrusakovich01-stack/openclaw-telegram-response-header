@@ -211,7 +211,7 @@ function describePace(data) {
   }
 }
 
-async function createLimitsReport(api) {
+async function createLimitsReport(api, warning = "") {
   let data;
   try {
     data = JSON.parse(await readFile(CACHE_FILE, "utf8"));
@@ -230,6 +230,7 @@ async function createLimitsReport(api) {
     `📊 ${reportTitle(api)}`,
     "",
   ];
+  if (warning) report.push(warning, "");
 
   if (!fresh) {
     report.push("⚠️ Cache is stale. Showing last-known values.");
@@ -347,7 +348,7 @@ async function deliverLimitsImage(api, ctx) {
     file = await makeLimitsImage(api);
   } catch (error) {
     api.logger.warn?.(`limits PNG render failed: ${error?.message ?? error}`);
-    return { text: `⚠️ PNG rendering failed; sending a text report instead.\n\n${await createLimitsReport(api)}` };
+    return { text: await createLimitsReport(api, "⚠️ PNG rendering failed; sending a text report instead.") };
   }
 
   const usageLine = await readUsageHeader(api);
@@ -374,7 +375,7 @@ async function deliverLimitsImage(api, ctx) {
     }
   } catch (error) {
     api.logger.warn?.(`limits PNG delivery failed: ${error?.message ?? error}`);
-    return { text: "⚠️ Could not send the image to Telegram.\n\n" + await createLimitsReport(api) };
+    return { text: await createLimitsReport(api, "⚠️ Could not send the image to Telegram.") };
   }
   // SDK fallback when the adapter has no direct media sender.
   return { text: caption, mediaUrl: file };
@@ -492,7 +493,9 @@ function isQuotaReport(text) {
 function isPrivateReportRoute(event, ctx) {
   const key = String(ctx?.sessionKey ?? event?.sessionKey ?? "");
   const from = String(ctx?.from ?? "");
+  const target = String(event?.to ?? ctx?.conversationId ?? "");
   if (key.includes(":telegram:group:") || from.includes("telegram:group:") ||
+      /^(?:telegram:)?-/u.test(target) || target.includes("telegram:group:") ||
       ctx?.messageThreadId != null || event?.threadId != null) return false;
   return /:telegram:direct:[0-9]+$/u.test(key) || /^telegram:[0-9]+$/u.test(from);
 }
@@ -589,6 +592,7 @@ function isHeaderCommandReply(text) {
      "⚠️ This command is no longer available after the plugin registry changed. Please try again.",
      "⚠️ This command selection is no longer valid. Please try again.",
      LIMITS_HELP, LIMITS_USERS, "Usage analytics is already running. Try again shortly.",
+      "⚠️ Usage cache is unavailable. Check the cache refresh service.",
      "Private report destination is unavailable.", "Analytics media delivery is unavailable.",
      "Session analytics is unavailable. Try /limits projects or /limits topics later.",
      "⛔ /limits is available only to the authorized owner in a private chat. Configure ownerTelegramId."].includes(body) ||
