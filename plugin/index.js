@@ -103,40 +103,90 @@ function modelLineWithVersion(model, timestamp = true, api) {
 function fallbackModelLineWithVersion(text) {
   const line = compactModelLine(text);
   const model = /^M:\*\*([^*\n]+)\*\*/u.exec(line)?.[1];
-  return model ? modelLineWithVersion(model, false) : line;
+  return model && model !== "?" && model !== "—" ? modelLineWithVersion(model, false) : "";
 }
 
-function cachedHeaderInZone(data, api) {
+const UNKNOWN_QUOTA = "W:**?%** ⬜⬜⬜⬜⬜ ~? ⚪";
+
+function quotaPrefix(label) {
+  if (label === "week") return "W";
+  if (label === "5h") return "5h";
+  // A reserved namespace makes arbitrary future window labels recognizable
+  // on both delivery paths without treating ordinary body text as a header.
+  const safe = String(label ?? "unknown").slice(0, 80).replace(/[^a-zA-Z0-9 ._-]/gu, "_").trim();
+  return "Q[" + (safe || "unknown") + "]";
+}
+
+function validPercent(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100;
+}
+
+function validReset(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 &&
+    Number.isFinite(new Date(value).getTime());
+}
+
+function quotaLine(prefix, aggregate, subscriptions, fresh, api, now) {
+  const members = subscriptions.map(row =>
+    Array.isArray(row?.windows) ? row.windows.filter(w => w?.label === aggregate.label) : []);
+  const complete = members.length > 0 && members.every(group => group.length === 1);
+  const windows = complete ? members.map(group => group[0]) : [];
+  const verified = fresh && complete && aggregate.comparable === true &&
+    validPercent(aggregate.remainingPercent) && windows.every(w => validPercent(w.remainingPercent));
+  const remaining = verified ? aggregate.remainingPercent : null;
+  const reset = verified && validReset(aggregate.earliestResetAt) ?
+    formatLocalTime(new Date(aggregate.earliestResetAt), api) : "?";
+  if (remaining === null) return `${prefix}:**?%** ⬜⬜⬜⬜⬜ ~? ⚪`;
+  const approximate = windows.some(w => w.usedPercent === 0);
+  const shown = (approximate ? "≈" : "") + Math.round(remaining) + "%";
+  const blocks = Math.round(remaining / 20);
+  const color = remaining <= 5 ? "🟥" : remaining <= 30 ? "🟨" : "🟩";
+  const paceInputs = windows.every(w => validReset(w.resetAt) &&
+    Number.isFinite(w.durationMs) && w.durationMs > 0);
+  const planned = paceInputs ? windows.reduce((sum, w) =>
+    sum + Math.max(0, Math.min(100, (w.resetAt - now) / w.durationMs * 100)), 0) / windows.length : null;
+  const pace = remaining <= 5 ? "🔴" : planned === null ? "⚪" : remaining >= planned ? "🟢" : "🟡";
+  return `${prefix}:**${shown}** ${color.repeat(blocks)}${"⬜".repeat(5 - blocks)} ~${reset} ${pace}`;
+}
+
+function cachedHeaderInZone(data, api, now = Date.now()) {
+  const generated = data?.cacheGeneratedAt;
+  const age = now - generated;
+  const fresh = typeof generated === "number" && Number.isFinite(generated) &&
+    age >= -60_000 && age <= CACHE_MAX_AGE_MS;
+  if (data?.schemaVersion === 2) {
+    const rows = Array.isArray(data.subscriptions) ? data.subscriptions : [];
+    const snapshots = Array.isArray(data.quotaWindows) ? data.quotaWindows : [];
+    const complete = fresh && rows.length > 0 && rows.length === data.configuredCount &&
+      rows.length === data.availableCount && Array.isArray(data.errors) && data.errors.length === 0;
+    const lines = [];
+    const seen = new Set();
+    for (const window of snapshots) {
+      if (!window || typeof window.label !== "string") continue;
+      const prefix = quotaPrefix(window.label);
+      if (seen.has(prefix)) continue;
+      seen.add(prefix);
+      const ambiguous = snapshots.filter(w => w && quotaPrefix(w.label) === prefix).length !== 1;
+      lines.push(quotaLine(prefix, window, rows, complete && !ambiguous, api, now));
+    }
+    return lines.join("\n") || UNKNOWN_QUOTA;
+  }
+  // Existing installations can retain a legacy weekly cache until refresh.
+  if (!fresh || data?.complete !== true || typeof data.header !== "string" ||
+      !data.header.trim()) return UNKNOWN_QUOTA;
   const header = data.header.trim();
   const stamp = Number(data.earliestResetAt);
-  const reset = Number.isFinite(stamp) && stamp > 0 && Number.isFinite(new Date(stamp).getTime())
-    ? formatLocalTime(new Date(stamp), api) : "?";
+  const reset = validReset(stamp) ? formatLocalTime(new Date(stamp), api) : "?";
   return header.replace(/~(?:\d{2}\.\d{2} \d{2}:\d{2}|\?)(?=\s|$)/u, "~" + reset);
 }
 
 async function readUsageHeader(api) {
   try {
-    const raw = await readFile(CACHE_FILE, "utf8");
-    const data = JSON.parse(raw);
-
-    const generated = Number(data.cacheGeneratedAt);
-    const age = Date.now() - generated;
-
-    if (
-      data.complete === true &&
-      typeof data.header === "string" &&
-      data.header.trim() &&
-      Number.isFinite(generated) &&
-      age >= -60_000 &&
-      age <= CACHE_MAX_AGE_MS
-    ) {
-      return cachedHeaderInZone(data, api);
-    }
+    return cachedHeaderInZone(JSON.parse(await readFile(CACHE_FILE, "utf8")), api);
   } catch {
     // Fail closed to unknown quota data.
+    return UNKNOWN_QUOTA;
   }
-
-  return "W:**?%** ⬜⬜⬜⬜⬜ ~? ⚪";
 }
 
 const DEFAULT_REPORT_TITLE = "OpenAI Usage Limits";
@@ -175,9 +225,7 @@ async function createLimitsReport(api) {
     ageMs >= -60_000 && ageMs <= CACHE_MAX_AGE_MS;
 
   const report = [
-    data.complete === true && typeof data.header === "string" && fresh ? cachedHeaderInZone(data, api) :
-      "W:**?%** ⬜⬜⬜⬜⬜ ~? ⚪",
-    "M:**—** (no LLM call)",
+    cachedHeaderInZone(data, api),
     "",
     `📊 ${reportTitle(api)}`,
     "",
@@ -303,7 +351,7 @@ async function deliverLimitsImage(api, ctx) {
   }
 
   const usageLine = await readUsageHeader(api);
-  const caption = `${usageLine}\nM:**—** (no LLM call)\n\n📊 ${reportTitle(api)} · infographic`;
+  const caption = `${usageLine}\n\n📊 ${reportTitle(api)} · infographic`;
 
   // Same channel adapter path as the built-in device-pair QR command.
   // Explicit local root ensures the generated image is allowed to be read.
@@ -388,7 +436,7 @@ async function deliverLimitsWithAnalytics(api, ctx, mode) {
     const chosen = mode === "projects" ? [["groups", "Groups & Projects"]]
       : mode === "topics" ? [["topics", "Topics & Trends"]]
       : [["groups", "Groups & Projects"], ["topics", "Topics & Trends"]];
-    const commandHeader = (await readUsageHeader(api)) + "\nM:**—** (no LLM call)\n\n";
+    const commandHeader = (await readUsageHeader(api)) + "\n\n";
     const failed = [];
     for (const [which, title] of chosen) {
       try {
@@ -431,10 +479,22 @@ function isDirectOwnerCommand(ctx, ownerTelegramId) {
 }
 
 function stripOldHeader(text) {
-  return text.replace(
-    /^\s*W:[^\n]*\nM:[^\n]*(?:\n\s*)?/u,
-    "",
-  );
+  return stripAnswerHeader(text);
+}
+
+function isQuotaReport(text) {
+  const original = String(text ?? "");
+  const body = stripAnswerHeader(original);
+  return original !== body && /^📊(?: |$)/u.test(body) &&
+    /^\s*(?:W|5h|Q\[[a-zA-Z0-9 ._-]+\]):/u.test(original);
+}
+
+function isPrivateReportRoute(event, ctx) {
+  const key = String(ctx?.sessionKey ?? event?.sessionKey ?? "");
+  const from = String(ctx?.from ?? "");
+  if (key.includes(":telegram:group:") || from.includes("telegram:group:") ||
+      ctx?.messageThreadId != null || event?.threadId != null) return false;
+  return /:telegram:direct:[0-9]+$/u.test(key) || /^telegram:[0-9]+$/u.test(from);
 }
 
 function resolveActualModel(event, runId) {
@@ -553,7 +613,7 @@ async function renderTopicReplyHeader({ api, event, ctx, store, modelLine }) {
   const lines = [];
   // W is a shared, opt-in topic display, not a per-sender entitlement.
   if (scope && settings.w) lines.push(await readUsageHeader(api));
-  if (settings.m) lines.push(modelLine());
+  if (settings.m) { const model = modelLine(); if (model) lines.push(model); }
   return lines.join("\n");
 }
 
@@ -676,8 +736,8 @@ export default definePluginEntry({
       const authenticatedOwnerCommand = Boolean(ctx) &&
         isDirectOwnerCommand(ctx, String(api.pluginConfig?.ownerTelegramId ?? "").trim());
       // A report-shaped body alone is not proof of authorization.
-      if ((owner || authenticatedOwnerCommand) &&
-        /^\s*W:[^\n]*\nM:[^\n]*\n\n📊/u.test(content)) return;
+      if ((authenticatedOwnerCommand || (owner && isPrivateReportRoute(event, ctx))) &&
+        isQuotaReport(content)) return;
       // Provider status/fallback notices are not model-generated answers.
       if (/^\s*↪️\s*Model Fallback/u.test(content)) return;
       const header = await renderTopicReplyHeader({
@@ -765,8 +825,8 @@ export default definePluginEntry({
         isDirectOwnerCommand(ctx, String(api.pluginConfig?.ownerTelegramId ?? "").trim());
       // Only an authenticated owner command may retain its own W/M header.
       // A report-shaped body without owner evidence must be sanitized.
-      if ((owner || authenticatedOwnerCommand) &&
-        /^W:[^\n]*\nM:[^\n]*\n\n📊 /u.test(event.payload.text)) {
+      if ((authenticatedOwnerCommand || (owner && isPrivateReportRoute(event, ctx))) &&
+        isQuotaReport(event.payload.text)) {
         return;
       }
 
