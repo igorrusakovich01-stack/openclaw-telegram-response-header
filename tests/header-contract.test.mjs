@@ -33,7 +33,11 @@ test("both Telegram reply paths and observed model hooks exist", () => {
   assert.match(plugin, /name:\s*"header"/);
   assert.match(plugin, /isTopicHeaderParticipant\(ctx\)/);
   assert.match(plugin, /requireAuth:\s*false/);
-  assert.match(plugin, /const observed = resolveSessionModel\(ctx, event\)/);
+  assert.match(plugin, /const observed = prepared\?\.model \?\? resolveSessionModel\(ctx, event\)/);
+  assert.match(plugin, /const prepared = consumePrepared\(event,ctx\)/);
+  assert.match(plugin, /usageState\?\.reasoningEffort/);
+  assert.match(plugin, /rememberThinking\(event\)/);
+  assert.match(plugin, /rememberPrepared\(event,ctx,finalText,runId,model,level\)/);
   assert.match(plugin, /const replyAudience = createReplyAudienceTracker\(\)/);
   assert.equal(
     (plugin.match(/replyAudience\.isOwnerReply\(event, ctx, api\.pluginConfig\?\.ownerTelegramId\)/g) ?? []).length,
