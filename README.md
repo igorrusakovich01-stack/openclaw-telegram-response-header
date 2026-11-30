@@ -23,7 +23,7 @@ Control Telegram reply headers by topic: show the observed model and optional Op
 ## Features
 
 - **W setting:** optional cached OpenAI quota windows (5h, W for weekly, Q[label] for other windows), visible to every participant on ordinary replies when enabled in that topic (off by default).
-- **M:** observed model identifier, explicit version when present in the identifier (e.g. `gpt-6.2-sol` -> `v6.2`), and update time. It is on by default per identifiable topic; unknown versions are not invented.
+- **M:** observed model and reasoning effort, with `?` for an unreported effort. OpenAI model identifiers omit the provider prefix for display only; `Upd` is the observation timestamp. No M line is added to model-free commands.
 - **`/limits`:** owner-only private Telegram command for three PNG reports: subscription quota, groups/projects, and topics/trends. Quota has a text fallback. It does not invoke an LLM.
 - **Multiple OpenAI OAuth profiles and quota windows:** preserves all windows returned by the provider (including five-hour and weekly windows), shows each account separately, and combines matching windows only when the data is comparable. The W setting controls the entire quota block; the W label itself still means weekly.
 - **Background updates:** Linux systemd user timer refreshes the local cache approximately every five minutes; cache is valid for up to ten minutes.
