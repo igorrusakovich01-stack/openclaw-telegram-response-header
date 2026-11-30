@@ -12,7 +12,7 @@ openclaw config set plugins.entries.telegram-response-header.config.ownerTelegra
 
 Replace the example ID. Use your bot's /whoami command or Telegram's own account tools to find your ID.
 
-The owner ID protects private `/limits`. Any identifiable Telegram forum-topic participant can modify that topic's W/M settings using `/header`. W is shared on ordinary replies when enabled, including previously saved W-on settings. By default W is off, M is on. Unidentified or contradictory topic routing suppresses both lines. `/header` command responses carry no model header.
+The owner ID protects private `/limits`. Any identifiable Telegram forum-topic participant can modify that topic's W/M settings using `/header`. All quota windows (5h, W for weekly, and Q[label] for other windows) are shared on ordinary replies when W is enabled, including previously saved W-on settings. By default W is off, M is on. Unidentified or contradictory topic routing suppresses both lines. `/header` command responses and private `/limits` reports carry no model header. The W setting toggles all quota lines.
 The owner ID is never stored in the repository.
 
 ## Optional
@@ -22,7 +22,7 @@ openclaw config set plugins.entries.telegram-response-header.config.reportTitle 
 openclaw config set plugins.entries.telegram-response-header.config.timeZone '"America/New_York"' --strict-json
 ```
 
-The plugin uses a valid explicit `timeZone`, then the legacy `OPENCLAW_USAGE_TIMEZONE` environment variable, then the OS zone, then UTC. All three reports and displayed W/M timestamps use the same resolved zone; cached reset times are reformatted from epoch milliseconds. The installer detects the OS zone for its collector; `--timezone` overrides that choice. Use the same zone for any separate collector consumers.
+The plugin uses a valid explicit `timeZone`, then the legacy `OPENCLAW_USAGE_TIMEZONE` environment variable, then the OS zone, then UTC. All three reports and displayed quota/model timestamps use the same resolved zone; cached reset times are reformatted from epoch milliseconds. The installer detects the OS zone for its collector; `--timezone` overrides that choice. Use the same zone for any separate collector consumers.
 
 ## Actual model in native Telegram delivery
 
