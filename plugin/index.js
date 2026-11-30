@@ -553,14 +553,24 @@ function isQuotaReport(text) {
     /^\s*(?:W|5h|Q\[[a-zA-Z0-9 ._-]+\]):/u.test(original);
 }
 
-function isPrivateReportRoute(event, ctx) {
-  const key = String(ctx?.sessionKey ?? event?.sessionKey ?? "");
-  const from = String(ctx?.from ?? "");
-  const target = String(event?.to ?? ctx?.conversationId ?? "");
-  if (key.includes(":telegram:group:") || from.includes("telegram:group:") ||
-      /^(?:telegram:)?-/u.test(target) || target.includes("telegram:group:") ||
-      ctx?.messageThreadId != null || event?.threadId != null) return false;
-  return /:telegram:direct:[0-9]+$/u.test(key) || /^telegram:[0-9]+$/u.test(from);
+function isPrivateReportRoute(event, ctx, ownerId) {
+  const owner = String(ownerId ?? "").trim();
+  if (!/^[0-9]+$/u.test(owner)) return false;
+  if (ctx?.messageThreadId != null || event?.threadId != null) return false;
+  const ids = [];
+  for (const key of [ctx?.sessionKey,event?.sessionKey]) {
+    if (!key) continue;
+    const match = /:telegram:direct:([0-9]+)$/u.exec(String(key));
+    if (!match) return false;
+    ids.push(match[1]);
+  }
+  for (const target of [ctx?.from, event?.to, ctx?.conversationId]) {
+    if (!target) continue;
+    const match = /^(?:telegram:)?([0-9]+)$/u.exec(String(target));
+    if (!match) return false;
+    ids.push(match[1]);
+  }
+  return ids.length > 0 && ids.every(id=>id===owner);
 }
 
 function resolveActualModel(event, runId) {
@@ -801,7 +811,8 @@ export default definePluginEntry({
       const authenticatedOwnerCommand = Boolean(ctx) &&
         isDirectOwnerCommand(ctx, String(api.pluginConfig?.ownerTelegramId ?? "").trim());
       // A report-shaped body alone is not proof of authorization.
-      if ((authenticatedOwnerCommand || (owner && isPrivateReportRoute(event, ctx))) &&
+      if ((authenticatedOwnerCommand || (isPrivateReportRoute(event, ctx, api.pluginConfig?.ownerTelegramId) &&
+          (owner || (!ctx?.senderId && !event?.senderId)))) &&
         isQuotaReport(content)) return;
       // Provider status/fallback notices are not model-generated answers.
       if (/^\s*↪️\s*Model Fallback/u.test(content)) return;
@@ -893,7 +904,8 @@ export default definePluginEntry({
         isDirectOwnerCommand(ctx, String(api.pluginConfig?.ownerTelegramId ?? "").trim());
       // Only an authenticated owner command may retain its own W/M header.
       // A report-shaped body without owner evidence must be sanitized.
-      if ((authenticatedOwnerCommand || (owner && isPrivateReportRoute(event, ctx))) &&
+      if ((authenticatedOwnerCommand || (isPrivateReportRoute(event, ctx, api.pluginConfig?.ownerTelegramId) &&
+          (owner || (!ctx?.senderId && !event?.senderId)))) &&
         isQuotaReport(event.payload.text)) {
         return;
       }
