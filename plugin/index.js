@@ -5,6 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
+import {
+  createReplyAudienceTracker,
+  stripAnswerHeader,
+  compactModelLine,
+} from "./reply-audience.mjs";
+import {
+  DEFAULT_LINES, NO_LINES, createTopicHeaderStore,
+  parseHeaderAction, topicForCommand, topicForReply,
+} from "./topic-header-settings.mjs";
 
 const CACHE_FILE = path.join(
   os.homedir(),
@@ -13,7 +22,9 @@ const CACHE_FILE = path.join(
   "codex-usage-current.json",
 );
 
+const HEADER_TOPICS_FILE = path.join(os.homedir(), ".openclaw", "telegram-response-header-topics.json");
 const RENDERER = path.join(os.homedir(), ".openclaw", "workspace", "tools", "render-limits-png");
+const ANALYTICS_RENDERER = path.join(os.homedir(), ".openclaw", "workspace", "tools", "render-limits-analytics");
 const IMAGE_DIR = path.join(os.homedir(), ".openclaw", "workspace", ".telegram-response-header-media");
 const runFile = promisify(execFile);
 
@@ -44,7 +55,16 @@ function cleanupMaps(now = Date.now()) {
 }
 
 function configuredTimeZone(api) {
-  return String(api?.pluginConfig?.timeZone || process.env.OPENCLAW_USAGE_TIMEZONE || "UTC");
+  for (const zone of [api?.pluginConfig?.timeZone, process.env.OPENCLAW_USAGE_TIMEZONE, Intl.DateTimeFormat().resolvedOptions().timeZone, "UTC"]) {
+    if (typeof zone !== "string" || !zone.trim()) continue;
+    try {
+      new Intl.DateTimeFormat("en", { timeZone: zone.trim() });
+      return zone.trim();
+    } catch {
+      // An invalid zone must not prevent replies or reports.
+    }
+  }
+  return "UTC";
 }
 
 function formatLocalTime(date = new Date(), api) {
@@ -53,12 +73,12 @@ function formatLocalTime(date = new Date(), api) {
   try {
     parts = new Intl.DateTimeFormat("en-GB", {
       timeZone: zone, day: "2-digit", month: "2-digit",
-      hour: "2-digit", minute: "2-digit", hour12: false,
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23",
     }).formatToParts(date);
   } catch {
     parts = new Intl.DateTimeFormat("en-GB", {
       timeZone: "UTC", day: "2-digit", month: "2-digit",
-      hour: "2-digit", minute: "2-digit", hour12: false,
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23",
     }).formatToParts(date);
   }
   const fields = Object.fromEntries(
@@ -67,7 +87,34 @@ function formatLocalTime(date = new Date(), api) {
   return `${fields.day}.${fields.month} ${fields.hour}:${fields.minute}`;
 }
 
-async function readUsageHeader() {
+// Expose a version only when the observed model ID states it explicitly.
+// Avoid inventing versions for aliases or unrecognized providers.
+function observedModelVersion(model) {
+  const found = /(?:^|[/-])(?:gpt-|qwen|gemini-)(\d+(?:\.\d+)+)(?=$|[-/])/iu.exec(String(model));
+  return found?.[1] ?? null;
+}
+
+function modelLineWithVersion(model, timestamp = true, api) {
+  const version = observedModelVersion(model);
+  const suffix = version ? ` · v${version}` : "";
+  return `M:**${model}**${suffix}${timestamp ? ` upd ${formatLocalTime(new Date(), api)}` : ""}`;
+}
+
+function fallbackModelLineWithVersion(text) {
+  const line = compactModelLine(text);
+  const model = /^M:\*\*([^*\n]+)\*\*/u.exec(line)?.[1];
+  return model ? modelLineWithVersion(model, false) : line;
+}
+
+function cachedHeaderInZone(data, api) {
+  const header = data.header.trim();
+  const stamp = Number(data.earliestResetAt);
+  const reset = Number.isFinite(stamp) && stamp > 0 && Number.isFinite(new Date(stamp).getTime())
+    ? formatLocalTime(new Date(stamp), api) : "?";
+  return header.replace(/~(?:\d{2}\.\d{2} \d{2}:\d{2}|\?)(?=\s|$)/u, "~" + reset);
+}
+
+async function readUsageHeader(api) {
   try {
     const raw = await readFile(CACHE_FILE, "utf8");
     const data = JSON.parse(raw);
@@ -83,7 +130,7 @@ async function readUsageHeader() {
       age >= -60_000 &&
       age <= CACHE_MAX_AGE_MS
     ) {
-      return data.header.trim();
+      return cachedHeaderInZone(data, api);
     }
   } catch {
     // Fail closed to unknown quota data.
@@ -128,7 +175,7 @@ async function createLimitsReport(api) {
     ageMs >= -60_000 && ageMs <= CACHE_MAX_AGE_MS;
 
   const report = [
-    data.header && fresh ? data.header.trim() :
+    data.complete === true && typeof data.header === "string" && fresh ? cachedHeaderInZone(data, api) :
       "W:**?%** ⬜⬜⬜⬜⬜ ~? ⚪",
     "M:**—** (no LLM call)",
     "",
@@ -151,19 +198,26 @@ async function createLimitsReport(api) {
       ? row.profileId : "unknown profile";
     const email = typeof row.email === "string" && row.email.includes("@")
       ? row.email : null;
-    const remaining = Number(row.remainingPercent);
-    const used = Number(row.usedPercent);
-    const approx = used === 0 ? "≈" : "";
-    // Display actual account identity, never an internal OAuth alias, when known.
     report.push(`💳 ${email || profile}`);
     report.push(`Plan: ${typeof row.plan === "string" ? row.plan : "unknown"}`);
-    report.push(`Remaining: ${Number.isFinite(remaining) ? approx + remaining + "%" : "unknown"} · used: ${Number.isFinite(used) ? used + "%" : "unknown"}`);
-    report.push(`Reset: ${formatUsageTimestamp(row.resetAt, api)} (${configuredTimeZone(api)})`);
-    const resetAt = Number(row.resetAt);
-    if (Number.isFinite(resetAt) && resetAt > 0 && Number.isFinite(remaining)) {
-      const planned = Math.max(0, Math.min(100, (resetAt - Date.now()) / WEEK_MS * 100));
-      const pace = remaining <= 5 ? "🔴" : remaining >= planned ? "🟢" : "🟡";
-      report.push(`On-pace target: ${planned.toFixed(1)}% ${pace}`);
+    const windows = Array.isArray(row.windows) ? row.windows :
+      [{ ...row, label: "week", durationMs: WEEK_MS }];
+    for (const window of windows) {
+      if (!window || typeof window !== "object") continue;
+      const remaining = window.remainingPercent;
+      const used = window.usedPercent;
+      const label = String(window.label ?? "unknown").replace(/[\r\n]/gu, " ").slice(0, 80);
+      report.push(`Window: ${label}`);
+      report.push(`Remaining: ${Number.isFinite(remaining) ? (used === 0 ? "≈" : "") + remaining + "%" : "unknown"} · used: ${Number.isFinite(used) ? used + "%" : "unknown"}`);
+      report.push(`Reset: ${formatUsageTimestamp(window.resetAt, api)} (${configuredTimeZone(api)})`);
+      const resetAt = window.resetAt;
+      const duration = window.durationMs;
+      if (Number.isFinite(resetAt) && resetAt > 0 && Number.isFinite(remaining) &&
+          Number.isFinite(duration) && duration > 0) {
+        const planned = Math.max(0, Math.min(100, (resetAt - Date.now()) / duration * 100));
+        const pace = remaining <= 5 ? "🔴" : remaining >= planned ? "🟢" : "🟡";
+        report.push(`On-pace target: ${planned.toFixed(1)}% ${pace}`);
+      }
     }
     report.push("");
   }
@@ -171,16 +225,22 @@ async function createLimitsReport(api) {
   if (data.complete === true && Number.isFinite(Number(data.overallPercent))) {
     const overall = Number(data.overallPercent);
     const approx = rows.some((row) => Number(row.usedPercent) === 0) ? "≈" : "";
-    report.push(`Overall remaining: ${approx}${overall}%`);
+    report.push(`Weekly remaining: ${approx}${overall}%`);
     report.push(`Pace: ${data.paceEmoji ?? "⚪"} ${describePace(data)}`);
     if (Number.isFinite(Number(data.plannedRemainingPercent))) {
       report.push(`Planned remaining: ${data.plannedRemainingPercent}%`);
     }
     report.push(`Next reset: ${formatUsageTimestamp(data.earliestResetAt, api)}`);
   } else {
-    report.push("Overall remaining: unknown (insufficient verified data)");
+    report.push("Weekly remaining: unknown (insufficient verified data)");
   }
 
+  for (const window of (Array.isArray(data.quotaWindows) ? data.quotaWindows : [])) {
+    if (window.label === "week") continue;
+    const value = window.comparable === true && Number.isFinite(window.remainingPercent)
+      ? `${window.remainingPercent.toFixed(1)}% (mean of matching accounts)` : "not comparable";
+    report.push(`Combined ${String(window.label).slice(0, 80)}: ${value}`);
+  }
   report.push(`Available subscriptions: ${rows.length}`);
   const excludedRows = Array.isArray(data.errors) ? data.errors : [];
   if (excludedRows.length > 0) {
@@ -242,7 +302,7 @@ async function deliverLimitsImage(api, ctx) {
     return { text: `⚠️ PNG rendering failed; sending a text report instead.\n\n${await createLimitsReport(api)}` };
   }
 
-  const usageLine = await readUsageHeader();
+  const usageLine = await readUsageHeader(api);
   const caption = `${usageLine}\nM:**—** (no LLM call)\n\n📊 ${reportTitle(api)} · infographic`;
 
   // Same channel adapter path as the built-in device-pair QR command.
@@ -270,6 +330,85 @@ async function deliverLimitsImage(api, ctx) {
   }
   // SDK fallback when the adapter has no direct media sender.
   return { text: caption, mediaUrl: file };
+}
+
+async function makeAnalyticsImages(api) {
+  await mkdir(IMAGE_DIR, { recursive: true, mode: 0o700 });
+  try {
+    for (const entry of await readdir(IMAGE_DIR, { withFileTypes: true })) {
+      if (!entry.isFile() || !/^limits-analytics-(?:groups|topics)-[a-f0-9-]{36}\.png$/u.test(entry.name)) continue;
+      const existing = path.join(IMAGE_DIR, entry.name);
+      if (Date.now() - (await stat(existing)).mtimeMs > 24 * 60 * 60 * 1000) await unlink(existing);
+    }
+  } catch {
+    // Cleanup is best effort.
+  }
+  const id = randomUUID();
+  const groups = path.join(IMAGE_DIR, "limits-analytics-groups-" + id + ".png");
+  const topics = path.join(IMAGE_DIR, "limits-analytics-topics-" + id + ".png");
+  await runFile("python3", [ANALYTICS_RENDERER, groups, topics, "--timezone", configuredTimeZone(api)], {
+    timeout: 95_000,
+    maxBuffer: 64 * 1024,
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+  });
+  return { groups, topics };
+}
+
+const LIMITS_HELP = "Usage: /limits | /limits quota | /limits projects | /limits topics | /limits users | /limits text";
+const LIMITS_USERS = "Individual token attribution is unavailable for authors sharing one topic history. Use /limits projects or /limits topics for aggregate usage.";
+let analyticsInProgress = false;
+
+async function deliverLimitsWithAnalytics(api, ctx, mode) {
+  if (mode === "users") return { text: LIMITS_USERS };
+  if (mode === "text") return { text: await createLimitsReport(api) };
+  if (mode === "quota") return deliverLimitsImage(api, ctx);
+  if (analyticsInProgress) return { text: "Usage analytics is already running. Try again shortly." };
+  analyticsInProgress = true;
+  try {
+    const original = mode === "all" ? await deliverLimitsImage(api, ctx) : null;
+    // Preserve the quota fallback when direct media delivery is unavailable.
+    if (original && original.suppressReply !== true) return original;
+    const to = ownerChatId(ctx);
+    if (!to) return { text: "Private report destination is unavailable." };
+    let adapter;
+    try {
+      adapter = await api.runtime.channel.outbound.loadAdapter("telegram");
+      if (!adapter?.sendMedia) return { text: "Analytics media delivery is unavailable." };
+    } catch {
+      return { text: "Analytics media delivery is unavailable." };
+    }
+    let images;
+    try {
+      images = await makeAnalyticsImages(api);
+    } catch {
+      // Do not log subprocess output: it may include private session data.
+      api.logger?.warn?.("limits analytics unavailable");
+      return { text: "Session analytics is unavailable. Try /limits projects or /limits topics later." };
+    }
+    const chosen = mode === "projects" ? [["groups", "Groups & Projects"]]
+      : mode === "topics" ? [["topics", "Topics & Trends"]]
+      : [["groups", "Groups & Projects"], ["topics", "Topics & Trends"]];
+    const commandHeader = (await readUsageHeader(api)) + "\nM:**—** (no LLM call)\n\n";
+    const failed = [];
+    for (const [which, title] of chosen) {
+      try {
+        await adapter.sendMedia({
+          cfg: api.config,
+          to,
+          text: commandHeader + "📊 " + title + " · today and retained history. Partial data is marked.",
+          mediaUrl: images[which],
+          mediaLocalRoots: [IMAGE_DIR],
+          ...(ctx.accountId ? { accountId: ctx.accountId } : {}),
+        });
+      } catch {
+        failed.push(title);
+      }
+    }
+    if (failed.length) return { text: "Analytics delivery failed: " + failed.join(", ") + ". Try again later." };
+    return { suppressReply: true };
+  } finally {
+    analyticsInProgress = false;
+  }
 }
 
 function isDirectOwnerCommand(ctx, ownerTelegramId) {
@@ -364,8 +503,58 @@ function resolveSessionModel(ctx, event) {
   return recent.length === 1 ? recent[0].ref : "?";
 }
 
-function alreadyHasUsageHeader(text) {
-  return /^\s*W:[^\n]*\nM:/u.test(text);
+// For /header, the Telegram adapter's sender and topic are the scope.
+// Do not use OpenClaw's agent/owner allowlist: normal topic members may not
+// have isAuthorizedSender=true. /limits keeps its separate owner-only check.
+function isTopicHeaderParticipant(ctx) {
+  const sender = String(ctx?.senderId ?? "").trim().replace(/^telegram:/u, "");
+  return ctx?.channel === "telegram" &&
+    /^[1-9][0-9]{0,18}$/u.test(sender) &&
+    topicForCommand(ctx) !== null;
+}
+
+function formatTopicHeaderStatus(settings) {
+  return "Header for this topic: W " + (settings.w ? "on" : "off") +
+    ", M " + (settings.m ? "on" : "off") +
+    "\nCommands: /header status | w on/off | m on/off | on | off | reset";
+}
+
+function isHeaderCommandReply(text) {
+  const body = stripAnswerHeader(text).trim();
+  return /^Header for this topic: W (?:on|off), M (?:on|off)\nCommands: \/header status \| w on\/off \| m on\/off \| on \| off \| reset$/u.test(body) ||
+    ["Use /header from a Telegram user inside a recognized forum topic.",
+     "Run /header inside a recognized Telegram forum topic.",
+     "Usage: /header status | w on/off | m on/off | on | off | reset",
+     "Header settings could not be read or saved. No change was confirmed.",
+     "⚠️ This command is no longer available after the plugin registry changed. Please try again.",
+     "⚠️ This command selection is no longer valid. Please try again.",
+     LIMITS_HELP, LIMITS_USERS, "Usage analytics is already running. Try again shortly.",
+     "Private report destination is unavailable.", "Analytics media delivery is unavailable.",
+     "Session analytics is unavailable. Try /limits projects or /limits topics later.",
+     "⛔ /limits is available only to the authorized owner in a private chat. Configure ownerTelegramId."].includes(body) ||
+    /^Analytics delivery failed: (?:Groups & Projects|Topics & Trends)(?:, Topics & Trends)?\. Try again later\.$/u.test(body);
+}
+
+async function renderTopicReplyHeader({ api, event, ctx, store, modelLine }) {
+  const scope = topicForReply(event, ctx);
+  let settings;
+  if (scope) {
+    try {
+      settings = await store.read(scope);
+    } catch {
+      // A broken preference file must not disclose quota or bypass a topic-off rule.
+      settings = NO_LINES;
+    }
+  } else {
+    // Unknown topic routes must not inherit another topic's preferences.
+    const session = String(ctx?.sessionKey ?? event?.sessionKey ?? "");
+    settings = /:telegram:direct:[0-9]+$/u.test(session) ? DEFAULT_LINES : NO_LINES;
+  }
+  const lines = [];
+  // W is a shared, opt-in topic display, not a per-sender entitlement.
+  if (scope && settings.w) lines.push(await readUsageHeader(api));
+  if (settings.m) lines.push(modelLine());
+  return lines.join("\n");
 }
 
 export default definePluginEntry({
@@ -374,18 +563,59 @@ export default definePluginEntry({
   description: "Adds deterministic W/M headers to final Telegram agent replies.",
 
   register(api) {
+    // Metadata-only correlation; never infer the sender from the last
+    // message in a shared Telegram group or topic.
+    const replyAudience = createReplyAudienceTracker();
+    const topicHeaderStore = createTopicHeaderStore(HEADER_TOPICS_FILE);
+    api.on("message_received", (event, ctx) => replyAudience.remember(event, ctx));
+    api.on("before_dispatch", (event, ctx) => replyAudience.remember(event, ctx));
+
     api.registerCommand({
       name: "limits",
-      description: "OpenAI usage limits and subscriptions",
+      description: "Private OpenAI quota and session usage reports",
       channels: ["telegram"],
       requireAuth: true,
-      acceptsArgs: false,
+      acceptsArgs: true,
       handler: async (ctx) => {
         const ownerTelegramId = String(api.pluginConfig?.ownerTelegramId ?? "").trim();
         if (!isDirectOwnerCommand(ctx, ownerTelegramId)) {
           return { text: "⛔ /limits is available only to the authorized owner in a private chat. Configure ownerTelegramId." };
         }
-        return await deliverLimitsImage(api, ctx);
+        const mode = String(ctx.args ?? "").trim().toLowerCase() || "all";
+        if (!["all", "quota", "projects", "topics", "users", "text"].includes(mode)) return { text: LIMITS_HELP };
+        return await deliverLimitsWithAnalytics(api, ctx, mode);
+      },
+    });
+
+    api.registerCommand({
+      name: "header",
+      description: "Let any Telegram forum topic participant configure W/M lines",
+      channels: ["telegram"],
+      requireAuth: false,
+      acceptsArgs: true,
+      handler: async (ctx) => {
+        // The message must originate from a Telegram group topic with an
+        // identifiable sender, even when the sender is not an OpenClaw owner.
+        if (!isTopicHeaderParticipant(ctx)) {
+          return { text: "Use /header from a Telegram user inside a recognized forum topic." };
+        }
+        const scope = topicForCommand(ctx);
+        if (!scope) {
+          return { text: "Run /header inside a recognized Telegram forum topic." };
+        }
+        const action = parseHeaderAction(ctx.args);
+        if (!action) {
+          return { text: "Usage: /header status | w on/off | m on/off | on | off | reset" };
+        }
+        try {
+          const settings = action.type === "status"
+            ? await topicHeaderStore.read(scope)
+            : await topicHeaderStore.change(scope, action);
+          return { text: formatTopicHeaderStatus(settings) };
+        } catch {
+          api.logger?.warn?.("Telegram header topic settings are unavailable");
+          return { text: "Header settings could not be read or saved. No change was confirmed." };
+        }
       },
     });
 
@@ -433,14 +663,34 @@ export default definePluginEntry({
 
     // The final-delivery fallback must cover Telegram's provider-owned route.
     api.on("message_sending", async (event, ctx) => {
-      const channel = ctx?.channelId ?? event.metadata?.channel;
+      const channel = event?.metadata?.channel ?? event?.channel ??
+        ctx?.messageProvider ?? ctx?.channel ?? ctx?.channelId;
       if (channel !== "telegram" || typeof event.content !== "string") return;
       const content = event.content;
-      if (!content.trim() || alreadyHasUsageHeader(content)) return;
+      if (!content.trim()) return;
+      if (isHeaderCommandReply(content)) {
+        const body = stripAnswerHeader(content).trimStart();
+        return body === content ? undefined : { content: body };
+      }
+      const owner = replyAudience.isOwnerReply(event, ctx, api.pluginConfig?.ownerTelegramId);
+      const authenticatedOwnerCommand = Boolean(ctx) &&
+        isDirectOwnerCommand(ctx, String(api.pluginConfig?.ownerTelegramId ?? "").trim());
+      // A report-shaped body alone is not proof of authorization.
+      if ((owner || authenticatedOwnerCommand) &&
+        /^\s*W:[^\n]*\nM:[^\n]*\n\n📊/u.test(content)) return;
       // Provider status/fallback notices are not model-generated answers.
       if (/^\s*↪️\s*Model Fallback/u.test(content)) return;
-      const model = resolveSessionModel(ctx, event);
-      return { content: `${await readUsageHeader()}\nM:**${model}**\n\n${stripOldHeader(content).trimStart()}` };
+      const header = await renderTopicReplyHeader({
+        api, event, ctx, store: topicHeaderStore,
+        modelLine: () => {
+          const observed = resolveSessionModel(ctx, event);
+          return observed !== "?" ? modelLineWithVersion(observed, true, api)
+            : fallbackModelLineWithVersion(content);
+        },
+      });
+      const body = stripAnswerHeader(content).trimStart();
+      const finalText = header ? header + "\n\n" + body : body;
+      return finalText === content ? undefined : { content: finalText };
     });
 
     // The first streamed Telegram block may be delivered before the
@@ -475,7 +725,7 @@ export default definePluginEntry({
     });
 
     api.on("reply_payload_sending", async (event, ctx) => {
-      const channel = event.channel ?? ctx?.channelId;
+      const channel = event.channel ?? ctx?.messageProvider ?? ctx?.channel ?? ctx?.channelId;
       if (channel !== "telegram") {
         return;
       }
@@ -494,6 +744,11 @@ export default definePluginEntry({
         return;
       }
 
+      if (isHeaderCommandReply(event.payload.text)) {
+        const body = stripAnswerHeader(event.payload.text).trimStart();
+        return body === event.payload.text ? undefined : { payload: { ...event.payload, text: body } };
+      }
+
       // Avoid prefixing stream/status lanes that are not an answer.
       if (
         event.payload.isReasoning === true ||
@@ -505,9 +760,13 @@ export default definePluginEntry({
         return;
       }
 
-      // This command produces its own truthful header without invoking an LLM.
-      // Do not replace M:— with a fabricated model label.
-      if (/^W:[^\n]*\nM:[^\n]*\n\n📊 /u.test(event.payload.text)) {
+      const owner = replyAudience.isOwnerReply(event, ctx, api.pluginConfig?.ownerTelegramId);
+      const authenticatedOwnerCommand = Boolean(ctx) &&
+        isDirectOwnerCommand(ctx, String(api.pluginConfig?.ownerTelegramId ?? "").trim());
+      // Only an authenticated owner command may retain its own W/M header.
+      // A report-shaped body without owner evidence must be sanitized.
+      if ((owner || authenticatedOwnerCommand) &&
+        /^W:[^\n]*\nM:[^\n]*\n\n📊 /u.test(event.payload.text)) {
         return;
       }
 
@@ -520,11 +779,18 @@ export default definePluginEntry({
         return;
       }
 
-      const usageHeader = await readUsageHeader();
-      const model = resolveActualModel(event, runId);
-      const modelHeader = `M:**${model}**`;
+      const header = await renderTopicReplyHeader({
+        api, event, ctx, store: topicHeaderStore,
+        modelLine: () => {
+          const model = resolveActualModel(event, runId);
+          return model !== "?" ? modelLineWithVersion(model, true, api)
+            : fallbackModelLineWithVersion(event.payload.text);
+        },
+      });
 
-      const body = stripOldHeader(event.payload.text).trimStart();
+      const body = stripAnswerHeader(event.payload.text).trimStart();
+      const finalText = header ? header + "\n\n" + body : body;
+      if (finalText === event.payload.text) return;
 
       // Dedupe only when correlation is known. Do not memoize a
       // session key as a run id: it would suppress future replies.
@@ -535,7 +801,7 @@ export default definePluginEntry({
       return {
         payload: {
           ...event.payload,
-          text: `${usageHeader}\n${modelHeader}\n\n${body}`,
+          text: finalText,
         },
       };
     });
