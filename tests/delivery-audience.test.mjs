@@ -130,14 +130,14 @@ test("reply_payload_sending: W/M are shared across participants", async () => {
   const other = await h.on("reply_payload_sending", event("r-other"), {
     channelId: "telegram", runId: "r-other", sessionKey: SESSION,
   });
-  assert.match(owner.payload.text, /^W:\*\*73%\*\*.*\nM:\*\*openai\/demo-model\*\*/);
+  assert.match(owner.payload.text, /^W:\*\*73%\*\*.*\n\nM:\*\*demo-model\*\*-\?\./);
   // The actual observed model must retain the documented update timestamp.
-  assert.match(owner.payload.text, /M:\*\*openai\/demo-model\*\* upd \d{2}\.\d{2} \d{2}:\d{2}/);
-  assert.match(other.payload.text, /M:\*\*openai\/demo-model\*\* upd \d{2}\.\d{2} \d{2}:\d{2}/);
+  assert.match(owner.payload.text, /M:\*\*demo-model\*\*-\?\. \*\*Upd\*\* \d{2}\.\d{2} \d{2}:\d{2}/);
+  assert.match(other.payload.text, /M:\*\*demo-model\*\*-\?\. \*\*Upd\*\* \d{2}\.\d{2} \d{2}:\d{2}/);
   assert.match(other.payload.text, /^W:\*\*73%\*\*/);
 });
 
-test("version 6.2 is explicit for observed model and no version is invented for aliases", async () => {
+test("agreed compact observed model format omits provider prefix and duplicate version", async () => {
   const h = harness();
   await h.command("header", ownerTopicCommand("w on"));
   await incoming(h, OWNER, "v-owner");
@@ -151,7 +151,7 @@ test("version 6.2 is explicit for observed model and no version is invented for 
 
   assert.match(owner.payload.text, /^W:/);
   assert.match(owner.payload.text,
-    /M:\*\*openai\/gpt-6\.2-sol\*\* · v6\.2 upd \d{2}\.\d{2} \d{2}:\d{2}/);
+    /M:gpt\*\*-6\.2-sol\*\*-\?\. \*\*Upd\*\* \d{2}\.\d{2} \d{2}:\d{2}/);
 
   const other = await h.on("reply_payload_sending", {
     kind: "final", channel: "telegram", runId: "v-other",
@@ -159,7 +159,7 @@ test("version 6.2 is explicit for observed model and no version is invented for 
     payload: { text: "Unversioned answer" },
   }, { channelId: "telegram", sessionKey: SESSION, runId: "v-other" });
 
-  assert.match(other.payload.text, /\nM:\*\*openai\/model-alias\*\* upd /);
+  assert.match(other.payload.text, /\n\nM:\*\*model-alias\*\*-\?\. \*\*Upd\*\* /);
   assert.doesNotMatch(other.payload.text, / · v\d/);
   assert.match(other.payload.text, /^W:/);
 });
@@ -176,7 +176,7 @@ test("version 6.2 is explicit in native message_sending model observations", asy
   }, { channelId: "telegram", runId: "v-message", sessionKey: SESSION });
 
   assert.match(result.content,
-    /^M:\*\*openai\/gpt-6\.2-sol\*\* · v6\.2 upd /);
+    /^M:gpt\*\*-6\.2-sol\*\*-\?\. \*\*Upd\*\* /);
   assert.doesNotMatch(result.content, /^W:/);
 });
 
@@ -200,7 +200,7 @@ test("message_sending: W is shared, stale W is replaced even without sender meta
     { channelId: "telegram", sessionKey: SESSION });
   assert.match(owner.content, /^W:\*\*73%\*\*/);
   assert.match(other.content, /^W:\*\*73%\*\*/);
-  assert.equal(unknown.content, "W:**73%** [synthetic]\nM:**openai/demo-model**\n\nUnknown answer");
+  assert.equal(unknown.content, "W:**73%** [synthetic]\n\nM:**demo-model**-?.\n\nUnknown answer");
 });
 
 test("default W off, M on; any topic participant can change, but unknown origins cannot", async () => {
@@ -244,7 +244,7 @@ test("default W off, M on; any topic participant can change, but unknown origins
     usageState: { resolvedRef: "openai/gpt-6.2-sol" },
     payload: { text: "Hello" },
   }, { channelId: "telegram", sessionKey: SESSION, runId: "default-owner" });
-  assert.match(result.payload.text, /^M:\*\*openai\/gpt-6\.2-sol\*\* · v6\.2/);
+  assert.match(result.payload.text, /^M:gpt\*\*-6\.2-sol\*\*-\?\./);
   assert.doesNotMatch(result.payload.text, /W:/);
 });
 
@@ -559,13 +559,13 @@ test("topic W toggles all quota lines; both hooks replace old multi-window heade
   const ctx = {channelId:"telegram",sessionKey:SESSION,runId:"multi"};
   const old = "5h:**22%**\nW:**11%**\nQ[monthly]:**12%**\nM:**openai/demo-model**\n\nAnswer";
   const native = await h.on("message_sending",{metadata:{channel:"telegram"},content:old},ctx);
-  assert.match(native.content,/^5h:\*\*≈100%\*\*.*\nW:\*\*88%\*\*.*\nQ\[monthly\]:\*\*40%\*\*.*\nM:\*\*openai\/demo-model\*\*\n\nAnswer$/u);
+  assert.match(native.content,/^5h:\*\*≈100%\*\*.*\nW:\*\*88%\*\*.*\nQ\[monthly\]:\*\*40%\*\*.*\n\nM:\*\*demo-model\*\*-\?\.\n\nAnswer$/u);
   const payload = await h.on("reply_payload_sending",{channel:"telegram",kind:"final",
     runId:"multi",usageState:{resolvedRef:"openai/demo-model"},payload:{text:old}},ctx);
-  assert.match(payload.payload.text,/^5h:.*\nW:.*\nQ\[monthly\]:.*\nM:.*\n\nAnswer$/u);
+  assert.match(payload.payload.text,/^5h:.*\nW:.*\nQ\[monthly\]:.*\n\nM:.*\n\nAnswer$/u);
   await h.command("header",ownerTopicCommand("w off"));
   const off = await h.on("message_sending",{metadata:{channel:"telegram"},content:old},ctx);
-  assert.equal(off.content,"M:**openai/demo-model**\n\nAnswer");
+  assert.equal(off.content,"M:**demo-model**-?.\n\nAnswer");
 });
 
 test("spoofed multi-window report cannot bypass a disabled group quota", async () => {
@@ -605,4 +605,48 @@ test("failed quota PNG render or delivery retains all private window lines witho
     assert.equal(await h.on("message_sending",{metadata:{channel:"telegram"},content:r.text},ctx),undefined);
     assert.equal(await h.on("reply_payload_sending",{channel:"telegram",kind:"final",payload:{text:r.text}},ctx),undefined);
   }
+});
+
+
+test("observed effort survives native Telegram formatting and never carries to a different run", async () => {
+  const h = harness({cache:windowCache()});
+  await h.command("header",ownerTopicCommand("w on"));
+  const ctx = {channelId:"telegram",sessionKey:SESSION,runId:"effort-run"};
+  const event = {channel:"telegram",kind:"final",runId:"effort-run",usageState:{
+    resolvedRef:"openai/gpt-6.2-astra",reasoningEffort:"max"},payload:{text:"Answer"}};
+  const first = await h.on("reply_payload_sending",event,ctx);
+  assert.match(first.payload.text,/^5h:.*\nW:.*\nQ\[monthly\]:.*\n\nM:gpt\*\*-6\.2-astra\*\*-Max\. \*\*Upd\*\* \d{2}\.\d{2} \d{2}:\d{2}\n\nAnswer$/u);
+  const transformed = first.payload.text.replace(/\*\*/gu,"") + "\nFooter";
+  const native = await h.on("message_sending",{metadata:{channel:"telegram"},content:transformed},
+    {channelId:"telegram",sessionKey:SESSION});
+  assert.match(native.content,/M:gpt\*\*-6\.2-astra\*\*-Max\. \*\*Upd\*\*/u);
+  assert.match(native.content,/\n\nAnswer\nFooter$/u);
+  const different = await h.on("reply_payload_sending",{...event,runId:"other",usageState:{
+    resolvedRef:"openai/gpt-6.2-astra"}},{...ctx,runId:"other"});
+  assert.match(different.payload.text,/M:gpt\*\*-6\.2-astra\*\*-\?\./u);
+});
+
+test("reasoning effort from llm_output is correlated by run and actual model, invalid values stay unknown", async () => {
+  const h = harness();
+  const ctx = {channelId:"telegram",sessionKey:SESSION,runId:"confirmed"};
+  await h.on("llm_output",{runId:"confirmed",provider:"openai",model:"gpt-6.2-sol",reasoningEffort:"medium"},ctx);
+  const native = await h.on("message_sending",{metadata:{channel:"telegram"},content:"Answer"},ctx);
+  assert.match(native.content,/^M:gpt\*\*-6\.2-sol\*\*-Medium\. \*\*Upd\*\*/u);
+  const event = {channel:"telegram",kind:"final",runId:"confirmed",usageState:{
+    resolvedRef:"openai/gpt-6.2-astra",reasoningEffort:"invented"},payload:{text:"Answer"}};
+  const result = await h.on("reply_payload_sending",event,ctx);
+  assert.match(result.payload.text,/^M:gpt\*\*-6\.2-astra\*\*-\?\./u);
+});
+
+test("private text report survives delivery with missing sender metadata only to exact owner", async () => {
+  const h = harness({cache:windowCache()});
+  const result = await h.command("limits",directLimits("text"));
+  const event = {metadata:{channel:"telegram"},content:result.text,to:OWNER};
+  const ctx = {channelId:"telegram",sessionKey:"agent:main:telegram:direct:"+OWNER};
+  assert.equal(await h.on("message_sending",event,ctx),undefined);
+  assert.equal(await h.on("reply_payload_sending",{channel:"telegram",kind:"final",payload:{text:result.text}},ctx),undefined);
+  const other = await h.on("message_sending",{...event,to:OTHER},{channelId:"telegram",sessionKey:"agent:main:telegram:direct:"+OTHER});
+  assert.doesNotMatch(other.content,/^5h:/u);
+  const conflict = await h.on("message_sending",{...event,to:"-100123"},ctx);
+  assert.doesNotMatch(conflict.content,/^5h:/u);
 });
