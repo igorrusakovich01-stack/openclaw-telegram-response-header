@@ -119,7 +119,8 @@ def draw_account(draw, x, y, w, h, row, index, now):
     rem = num(row.get("remainingPercent"))
     used = num(row.get("usedPercent"))
     reset = num(row.get("resetAt"))
-    planned = None if reset is None else min(100, max(0, (reset - now) / WEEK_MS * 100))
+    duration = num(row.get("durationMs"))
+    planned = None if reset is None or duration is None or duration <= 0 else min(100, max(0, (reset - now) / duration * 100))
     state, state_color = status(rem, planned)
 
     chip_x = x + 32
@@ -129,7 +130,8 @@ def draw_account(draw, x, y, w, h, row, index, now):
     profile_label, sz = fit_text(draw, display_name, w - 390, 31, 23, True)
     text(draw, (x + 103, y + 36), profile_label, sz, NAVY, True)
     # Keep OAuth alias solely in internal cache/failover config.
-    text(draw, (x + 103, y + 77), f"Plan: {plan}", 24, MUTED)
+    subtitle, size = fit_text(draw, f"Plan: {plan} / {row.get('label', 'week')}", w - 435, 24, 17)
+    text(draw, (x + 103, y + 77), subtitle, size, MUTED)
 
     rectangle(draw, (x + w - 305, y + 36, x + w - 32, y + 82), 22, "#f2f6f7")
     draw.ellipse((x + w - 285, y + 50, x + w - 263, y + 72), fill=state_color)
@@ -169,11 +171,19 @@ def main():
     now = int(datetime.now(TZ).timestamp() * 1000)
     gen = num(data.get("cacheGeneratedAt"))
     fresh = gen is not None and -60000 <= now - gen <= 600000
-    n = min(len(rows), 8)
+    cards = []
+    for i, row in enumerate(rows):
+        windows = row.get("windows")
+        if not isinstance(windows, list):
+            windows = [{**row, "label": "week", "durationMs": WEEK_MS}]
+        for window in windows:
+            if isinstance(window, dict):
+                cards.append((i, {**row, **window}))
+    n = min(len(cards), 8)
     account_height = 346
     account_gap = 24
     height = 570 + n * (account_height + account_gap) + 235
-    if len(rows) > n:
+    if len(cards) > n:
         height += 48
 
     img = Image.new("RGB", (WIDTH, height), BG)
@@ -192,12 +202,12 @@ def main():
         rectangle(draw, (x + 16 + i * 17, 124 - hh, x + 27 + i * 17, 124), 3, color)
     title, title_size = fit_text(draw, report_title, 650, 43, 25, True)
     text(draw, (x + 94, 63), title, title_size, NAVY, True)
-    text(draw, (x + 96, 115), "OpenAI · Weekly limits", 25, MUTED)
+    text(draw, (x + 96, 115), "OpenAI · Quota windows", 25, MUTED)
     text(draw, (x + w, 94), f"Snapshot: {fmt_time(gen)}", 23, MUTED, False, "ra")
 
     sum_y = 177
     rectangle(draw, (x, sum_y, x + w, sum_y + 350), 28, "#edf9f3", "#d6efdf", 2)
-    text(draw, (x + 28, sum_y + 25), "Overall remaining", 29, NAVY, True)
+    text(draw, (x + 28, sum_y + 25), "Weekly remaining", 29, NAVY, True)
 
     overall = num(data.get("overallPercent")) if data.get("complete") is True else None
     text(draw, (x + 28, sum_y + 84), fmt_pct(overall, 0), 87, GREEN if overall is not None else MUTED, True)
@@ -216,16 +226,16 @@ def main():
         text(draw, (x + 40, sum_y + 309), "WARNING: Usage cache is stale", 22, "#975422", True)
 
     y = 551
-    for i, row in enumerate(rows[:n]):
+    for i, row in cards[:n]:
         draw_account(draw, x, y, w, account_height, row, i, now)
         y += account_height + account_gap
 
-    if len(rows) > n:
-        text(draw, (x + 22, y + 6), f"Additional subscriptions: {len(rows) - n}", 25, MUTED)
+    if len(cards) > n:
+        text(draw, (x + 22, y + 6), f"Additional windows: {len(cards) - n}; see text report", 25, MUTED)
         y += 48
 
     rectangle(draw, (x, y + 2, x + w, y + 186), 24, "#edf4f8")
-    text(draw, (x + 25, y + 19), "Next reset", 26, NAVY, True)
+    text(draw, (x + 25, y + 19), "Next weekly reset", 26, NAVY, True)
     text(draw, (x + w - 26, y + 19), fmt_time(data.get("earliestResetAt")), 27, NAVY, True, "ra")
     text(draw, (x + 25, y + 66), f"Available subscriptions: {data.get('availableCount', len(rows))}", 23, MUTED)
     text(draw, (x + 25, y + 106), f"Unavailable profiles: {len(errors)}", 23, MUTED)
