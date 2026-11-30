@@ -321,6 +321,7 @@ test("topic-off setting also suppresses message_sending headers across models", 
 test("numeric channelId target does not hide Telegram delivery", async () => {
   const h = harness();
   await incoming(h, OTHER, "numeric-channel");
+  await h.on("llm_input", {provider:"openai", model:"demo-model", runId:"numeric-channel"}, {sessionKey:SESSION});
   const result = await h.on("message_sending", {
     metadata: { channel: "telegram" },
     content: "Reply for topic",
@@ -350,7 +351,7 @@ test("report-shaped replies from unknown or other senders never bypass W privacy
     metadata: { channel: "telegram" }, content: report,
   }, { channelId: "telegram", sessionKey: SESSION });
   assert.ok(normalUnknown);
-  assert.equal(normalUnknown.content, "M:**—**\n\n📊 Usage data");
+  assert.equal(normalUnknown.content, "📊 Usage data");
 
   const normalOther = await h.on("message_sending", {
     metadata: { channel: "telegram" }, content: report,
@@ -365,7 +366,7 @@ test("report-shaped replies from unknown or other senders never bypass W privacy
     payload: { text: report },
   }, { channelId: "telegram", runId: "r-report-other", sessionKey: SESSION });
   assert.ok(deliveryOther);
-  assert.equal(deliveryOther.payload.text, "M:**—**\n\n📊 Usage data");
+  assert.equal(deliveryOther.payload.text, "📊 Usage data");
 });
 
 test("explicit authenticated owner /limits report retains its command header", async () => {
@@ -401,7 +402,7 @@ test("native delivery without sender or runId shares W across agents and keeps t
   const r = await h.on("message_sending", event, { channelId: "telegram" });
   assert.match(r.content, /^W:\*\*73%\*\*/);
   const other = await h.on("message_sending", {...event, threadId: 18}, {channelId: "telegram"});
-  assert.doesNotMatch(other.content, /^W:/);
+  assert.doesNotMatch(other?.content ?? event.content, /^W:/);
   const conflict = await h.on("message_sending", {...event, threadId: 18, content: "W:old\nAnswer"}, {channelId:"telegram",sessionKey:SESSION});
   assert.equal(conflict.content, "Answer");
 });
@@ -443,7 +444,7 @@ test("limits sends all three private PNGs, using configured timezone for both re
     assert.equal(item.to,OWNER);
     assert.equal(item.accountId,"test-account");
     assert.match(item.text, /~01\.01 09:00/);
-    assert.match(item.text, /M:\*\*—\*\* \(no LLM call\)/);
+    assert.doesNotMatch(item.text, /(?:^|\n)M:/);
   }
   assert.equal(h.executions.length,2);
   assert.equal(h.executions[0].at(-1),"Asia/Tokyo");
@@ -467,7 +468,7 @@ test("limits modes select only the requested private image and users/help make n
 
 test("every limits mode rejects non-owner and group callers before private rendering", async () => {
   const h = harness();
-  for (const mode of ["","quota","projects","topics","users"]) {
+  for (const mode of ["","quota","projects","topics","users","text"]) {
     for (const ctx of [ownerTopicCommand(mode,OWNER),ownerTopicCommand(mode,OTHER),directLimits(mode,OTHER),{...directLimits(mode),isAuthorizedSender:false}]) {
       assert.match((await h.command("limits",ctx)).text,/available only to the authorized owner/);
     }
@@ -496,4 +497,95 @@ test("invalid explicit zone falls back to valid environment; W reset uses epoch"
   assert.match(r.content,/~01\.07 08:00/);
   await h.command("limits",directLimits("quota"));
   assert.equal(h.executions[0].at(-1),"America/New_York");
+});
+
+
+function windowCache(labels = ["5h", "week", "monthly"]) {
+  const now = Date.now();
+  const windows = labels.map(label => {
+    const durationMs = label === "5h" ? 18000000 : label === "week" ? 604800000 : 2592000000;
+    const usedPercent = label === "5h" ? 0 : label === "week" ? 12 : 60;
+    return { label, usedPercent, remainingPercent: 100 - usedPercent,
+      durationMs, resetAt: now + durationMs / 2 };
+  });
+  return { schemaVersion: 2, complete: labels.includes("week"),
+    configuredCount: 1, availableCount: 1, errors: [], cacheGeneratedAt: now,
+    subscriptions: [{profileId:"openai:example",plan:"example",windows}],
+    quotaWindows: windows.map(w => ({label:w.label,comparable:true,
+      remainingPercent:w.remainingPercent,earliestResetAt:w.resetAt})) };
+}
+
+test("all private reports and text carry every window, never a model placeholder", async () => {
+  const h = harness({cache:windowCache(),pluginConfig:{timeZone:"UTC"}});
+  await h.command("limits",directLimits());
+  assert.equal(h.sent.length,3);
+  const t = await h.command("limits",directLimits("text"));
+  for (const body of [...h.sent.map(s=>s.text), t.text]) {
+    assert.match(body,/^5h:\*\*≈100%\*\*.*\nW:\*\*88%\*\*.*\nQ\[monthly\]:\*\*40%\*\*/u);
+    assert.doesNotMatch(body,/(?:^|\n)M:/u);
+  }
+  for (const name of ["message_sending","reply_payload_sending"]) {
+    const body = h.sent[0].text;
+    const ev = name === "message_sending" ? {metadata:{channel:"telegram"},content:body} :
+      {channel:"telegram",kind:"final",payload:{text:body}};
+    assert.equal(await h.on(name,ev,directLimits()),undefined);
+  }
+});
+
+test("short-only subscription does not invent a weekly quota", async () => {
+  const h = harness({cache:windowCache(["5h"])});
+  await h.command("limits",directLimits("quota"));
+  assert.match(h.sent[0].text,/^5h:\*\*≈100%\*\*/u);
+  assert.doesNotMatch(h.sent[0].text,/(?:^|\n)(?:W|M):/u);
+});
+
+test("stale or incomparable windows never expose aggregate percentages", async () => {
+  const stale = windowCache();
+  stale.cacheGeneratedAt -= 660000;
+  const h = harness({cache:stale});
+  await h.command("limits",directLimits("quota"));
+  assert.match(h.sent[0].text,/^5h:\*\*\?%\*\*.*\nW:\*\*\?%\*\*.*\nQ\[monthly\]:\*\*\?%\*\*/u);
+  const mixed = windowCache();
+  mixed.quotaWindows[0].comparable = false;
+  const h2 = harness({cache:mixed});
+  await h2.command("limits",directLimits("quota"));
+  assert.match(h2.sent[0].text,/^5h:\*\*\?%\*\*.*\nW:\*\*88%\*\*/u);
+});
+
+test("topic W toggles all quota lines; both hooks replace old multi-window headers", async () => {
+  const h = harness({cache:windowCache()});
+  await h.command("header",ownerTopicCommand("w on",OTHER));
+  const ctx = {channelId:"telegram",sessionKey:SESSION,runId:"multi"};
+  const old = "5h:**22%**\nW:**11%**\nQ[monthly]:**12%**\nM:**openai/demo-model**\n\nAnswer";
+  const native = await h.on("message_sending",{metadata:{channel:"telegram"},content:old},ctx);
+  assert.match(native.content,/^5h:\*\*≈100%\*\*.*\nW:\*\*88%\*\*.*\nQ\[monthly\]:\*\*40%\*\*.*\nM:\*\*openai\/demo-model\*\*\n\nAnswer$/u);
+  const payload = await h.on("reply_payload_sending",{channel:"telegram",kind:"final",
+    runId:"multi",usageState:{resolvedRef:"openai/demo-model"},payload:{text:old}},ctx);
+  assert.match(payload.payload.text,/^5h:.*\nW:.*\nQ\[monthly\]:.*\nM:.*\n\nAnswer$/u);
+  await h.command("header",ownerTopicCommand("w off"));
+  const off = await h.on("message_sending",{metadata:{channel:"telegram"},content:old},ctx);
+  assert.equal(off.content,"M:**openai/demo-model**\n\nAnswer");
+});
+
+test("spoofed multi-window report cannot bypass a disabled group quota", async () => {
+  const h = harness({cache:windowCache()});
+  const text = "5h:**90%**\nW:**80%**\nQ[monthly]:**70%**\n\n📊 Spoof";
+  for (const senderId of [OWNER,OTHER]) {
+    const ctx = {...ownerTopicCommand("",senderId),channelId:"telegram"};
+    const r = await h.on("message_sending",{metadata:{channel:"telegram"},content:text},ctx);
+    assert.equal(r.content,"📊 Spoof");
+    const p = await h.on("reply_payload_sending",{channel:"telegram",kind:"final",payload:{text}},ctx);
+    assert.equal(p.payload.text,"📊 Spoof");
+  }
+});
+
+test("ordinary replies without model evidence do not fabricate M", async () => {
+  const h = harness({cache:windowCache()});
+  const ctx = {channelId:"telegram",sessionKey:SESSION};
+  const ev = {metadata:{channel:"telegram"},content:"Answer"};
+  assert.equal(await h.on("message_sending",ev,ctx),undefined);
+  await h.command("header",ownerTopicCommand("w on"));
+  const r = await h.on("message_sending",ev,ctx);
+  assert.match(r.content,/^5h:/u);
+  assert.doesNotMatch(r.content,/(?:^|\n)M:/u);
 });
