@@ -75,15 +75,24 @@ export function createReplyAudienceTracker({
   return { remember, isOwnerReply };
 }
 
+// Consume only a contiguous leading header, including the reserved future
+// window namespace. Legacy W/M lines remain accepted for safe replacement.
+const HEADER_LINE = /^(?:W|M):[^\n]*$|^(?:5h|Q\[[a-zA-Z0-9 ._-]+\]):\*\*(?:≈?\d{1,3}%|\?%)\*\*[^\n]*$/u;
+
+function splitAnswerHeader(text) {
+  const raw = String(text ?? "");
+  const lines = raw.trimStart().split("\n");
+  const header = [];
+  while (lines.length && HEADER_LINE.test(lines[0])) header.push(lines.shift());
+  return { header, body: header.length ? lines.join("\n").trimStart() : raw };
+}
+
 export function stripAnswerHeader(text) {
-  return String(text ?? "").replace(
-    /^\s*(?:(?:W|M):[^\n]*(?:\n|$)){1,2}\s*/u,
-    "",
-  );
+  return splitAnswerHeader(text).body;
 }
 
 export function compactModelLine(text) {
-  const modelLine = /^\s*(?:W:[^\n]*\n)?(M:[^\n]*)/u.exec(String(text ?? ""))?.[1];
+  const modelLine = splitAnswerHeader(text).header.find(line => line.startsWith("M:"));
   const model = /^M:\*\*([^*\n]+)\*\*/u.exec(modelLine ?? "")?.[1];
   return model ? `M:**${model}**` : "M:**?**";
 }
