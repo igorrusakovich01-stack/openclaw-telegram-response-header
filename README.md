@@ -34,7 +34,7 @@ Control Telegram reply headers by topic: show the observed model and optional Op
 Default for a recognized Telegram topic (W off, M on):
 
 ```text
-M:**openai/gpt-6.2-sol** · v6.2 upd 20.11 12:27
+M:gpt**​-6.2-sol**-?. **Upd** 20.11 12:27
 
 Your bot's normal response...
 ```
