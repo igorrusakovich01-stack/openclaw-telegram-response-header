@@ -25,7 +25,7 @@ Control Telegram reply headers by topic: show the observed model and optional Op
 - **W:** optional cached OpenAI weekly quota remaining, visible to every participant on ordinary replies when enabled in that topic (off by default).
 - **M:** observed model identifier, explicit version when present in the identifier (e.g. `gpt-6.2-sol` -> `v6.2`), and update time. It is on by default per identifiable topic; unknown versions are not invented.
 - **`/limits`:** owner-only private Telegram command for three PNG reports: subscription quota, groups/projects, and topics/trends. Quota has a text fallback. It does not invoke an LLM.
-- **Multiple OpenAI OAuth profiles:** reads available profiles and shows each subscription; combines percentages only when provider plan information is comparable.
+- **Multiple OpenAI OAuth profiles and quota windows:** preserves all windows returned by the provider (including five-hour and weekly windows), shows each account separately, and combines matching windows only when the data is comparable. W remains the weekly-only public indicator.
 - **Background updates:** Linux systemd user timer refreshes the local cache approximately every five minutes; cache is valid for up to ten minutes.
 - **No alerts or unsolicited notifications.** The plugin adds information to existing bot responses.
 
@@ -69,6 +69,7 @@ and remains available in the owner's private chat.
 
 - `/limits` sends all three images; `/limits quota` sends the subscription report only.
 - `/limits projects` and `/limits topics` send their individual charts.
+- `/limits text` displays all reported windows and comparable per-window means, including when the quota PNG is capped at eight window cards. Unknown duration or missing values are not guessed.
 - `/limits users` explains why shared topic histories cannot provide exact per-author attribution.
 
 Analytics uses read-only `sessions.usage` for all agents, with two bounded requests (today and retained history since 2020). Rankings cover Telegram forum groups/topics; aggregate totals and daily trends include all sessions. The API limit is 1,000 session rows; capped or incomplete data is marked. These token counts are not OAuth quota or monetary costs. Analytics availability depends on the Gateway RPC and its usage cache.
@@ -134,7 +135,7 @@ See [Configuration](docs/configuration.md) and [Security and privacy](SECURITY.m
 ## How it works
 
 1. `tools/codex-usage-header` discovers the selected agent's OpenAI OAuth profile identifiers.
-2. It requests each profile's `codex.accountUsage` data through the local Gateway.
+2. It requests each profile's `codex.accountUsage` data through the local Gateway and retains every reported quota window, preserving legacy weekly fields for W.
 3. `tools/codex-usage-cache-update` atomically writes the usage JSON cache with restricted filesystem permissions.
 4. A systemd user timer refreshes the cache every five minutes.
 5. The plugin applies independently configurable W/M lines for the verified Telegram topic. W follows the shared topic setting, independently of sender identity; M follows the topic setting and model metadata.
