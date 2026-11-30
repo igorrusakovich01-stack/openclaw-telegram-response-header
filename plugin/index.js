@@ -198,19 +198,26 @@ async function createLimitsReport(api) {
       ? row.profileId : "unknown profile";
     const email = typeof row.email === "string" && row.email.includes("@")
       ? row.email : null;
-    const remaining = Number(row.remainingPercent);
-    const used = Number(row.usedPercent);
-    const approx = used === 0 ? "≈" : "";
-    // Display actual account identity, never an internal OAuth alias, when known.
     report.push(`💳 ${email || profile}`);
     report.push(`Plan: ${typeof row.plan === "string" ? row.plan : "unknown"}`);
-    report.push(`Remaining: ${Number.isFinite(remaining) ? approx + remaining + "%" : "unknown"} · used: ${Number.isFinite(used) ? used + "%" : "unknown"}`);
-    report.push(`Reset: ${formatUsageTimestamp(row.resetAt, api)} (${configuredTimeZone(api)})`);
-    const resetAt = Number(row.resetAt);
-    if (Number.isFinite(resetAt) && resetAt > 0 && Number.isFinite(remaining)) {
-      const planned = Math.max(0, Math.min(100, (resetAt - Date.now()) / WEEK_MS * 100));
-      const pace = remaining <= 5 ? "🔴" : remaining >= planned ? "🟢" : "🟡";
-      report.push(`On-pace target: ${planned.toFixed(1)}% ${pace}`);
+    const windows = Array.isArray(row.windows) ? row.windows :
+      [{ ...row, label: "week", durationMs: WEEK_MS }];
+    for (const window of windows) {
+      if (!window || typeof window !== "object") continue;
+      const remaining = window.remainingPercent;
+      const used = window.usedPercent;
+      const label = String(window.label ?? "unknown").replace(/[\r\n]/gu, " ").slice(0, 80);
+      report.push(`Window: ${label}`);
+      report.push(`Remaining: ${Number.isFinite(remaining) ? (used === 0 ? "≈" : "") + remaining + "%" : "unknown"} · used: ${Number.isFinite(used) ? used + "%" : "unknown"}`);
+      report.push(`Reset: ${formatUsageTimestamp(window.resetAt, api)} (${configuredTimeZone(api)})`);
+      const resetAt = window.resetAt;
+      const duration = window.durationMs;
+      if (Number.isFinite(resetAt) && resetAt > 0 && Number.isFinite(remaining) &&
+          Number.isFinite(duration) && duration > 0) {
+        const planned = Math.max(0, Math.min(100, (resetAt - Date.now()) / duration * 100));
+        const pace = remaining <= 5 ? "🔴" : remaining >= planned ? "🟢" : "🟡";
+        report.push(`On-pace target: ${planned.toFixed(1)}% ${pace}`);
+      }
     }
     report.push("");
   }
@@ -218,16 +225,22 @@ async function createLimitsReport(api) {
   if (data.complete === true && Number.isFinite(Number(data.overallPercent))) {
     const overall = Number(data.overallPercent);
     const approx = rows.some((row) => Number(row.usedPercent) === 0) ? "≈" : "";
-    report.push(`Overall remaining: ${approx}${overall}%`);
+    report.push(`Weekly remaining: ${approx}${overall}%`);
     report.push(`Pace: ${data.paceEmoji ?? "⚪"} ${describePace(data)}`);
     if (Number.isFinite(Number(data.plannedRemainingPercent))) {
       report.push(`Planned remaining: ${data.plannedRemainingPercent}%`);
     }
     report.push(`Next reset: ${formatUsageTimestamp(data.earliestResetAt, api)}`);
   } else {
-    report.push("Overall remaining: unknown (insufficient verified data)");
+    report.push("Weekly remaining: unknown (insufficient verified data)");
   }
 
+  for (const window of (Array.isArray(data.quotaWindows) ? data.quotaWindows : [])) {
+    if (window.label === "week") continue;
+    const value = window.comparable === true && Number.isFinite(window.remainingPercent)
+      ? `${window.remainingPercent.toFixed(1)}% (mean of matching accounts)` : "not comparable";
+    report.push(`Combined ${String(window.label).slice(0, 80)}: ${value}`);
+  }
   report.push(`Available subscriptions: ${rows.length}`);
   const excludedRows = Array.isArray(data.errors) ? data.errors : [];
   if (excludedRows.length > 0) {
@@ -341,12 +354,13 @@ async function makeAnalyticsImages(api) {
   return { groups, topics };
 }
 
-const LIMITS_HELP = "Usage: /limits | /limits quota | /limits projects | /limits topics | /limits users";
+const LIMITS_HELP = "Usage: /limits | /limits quota | /limits projects | /limits topics | /limits users | /limits text";
 const LIMITS_USERS = "Individual token attribution is unavailable for authors sharing one topic history. Use /limits projects or /limits topics for aggregate usage.";
 let analyticsInProgress = false;
 
 async function deliverLimitsWithAnalytics(api, ctx, mode) {
   if (mode === "users") return { text: LIMITS_USERS };
+  if (mode === "text") return { text: await createLimitsReport(api) };
   if (mode === "quota") return deliverLimitsImage(api, ctx);
   if (analyticsInProgress) return { text: "Usage analytics is already running. Try again shortly." };
   analyticsInProgress = true;
@@ -568,7 +582,7 @@ export default definePluginEntry({
           return { text: "⛔ /limits is available only to the authorized owner in a private chat. Configure ownerTelegramId." };
         }
         const mode = String(ctx.args ?? "").trim().toLowerCase() || "all";
-        if (!["all", "quota", "projects", "topics", "users"].includes(mode)) return { text: LIMITS_HELP };
+        if (!["all", "quota", "projects", "topics", "users", "text"].includes(mode)) return { text: LIMITS_HELP };
         return await deliverLimitsWithAnalytics(api, ctx, mode);
       },
     });
