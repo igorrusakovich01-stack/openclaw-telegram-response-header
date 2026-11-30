@@ -811,8 +811,8 @@ export default definePluginEntry({
       const authenticatedOwnerCommand = Boolean(ctx) &&
         isDirectOwnerCommand(ctx, String(api.pluginConfig?.ownerTelegramId ?? "").trim());
       // A report-shaped body alone is not proof of authorization.
-      if ((authenticatedOwnerCommand || (isPrivateReportRoute(event, ctx, api.pluginConfig?.ownerTelegramId) &&
-          (owner || (!ctx?.senderId && !event?.senderId)))) &&
+      if ((isPrivateReportRoute(event, ctx, api.pluginConfig?.ownerTelegramId) &&
+          (authenticatedOwnerCommand || owner || (!ctx?.senderId && !event?.senderId))) &&
         isQuotaReport(content)) return;
       // Provider status/fallback notices are not model-generated answers.
       if (/^\s*↪️\s*Model Fallback/u.test(content)) return;
@@ -904,8 +904,8 @@ export default definePluginEntry({
         isDirectOwnerCommand(ctx, String(api.pluginConfig?.ownerTelegramId ?? "").trim());
       // Only an authenticated owner command may retain its own W/M header.
       // A report-shaped body without owner evidence must be sanitized.
-      if ((authenticatedOwnerCommand || (isPrivateReportRoute(event, ctx, api.pluginConfig?.ownerTelegramId) &&
-          (owner || (!ctx?.senderId && !event?.senderId)))) &&
+      if ((isPrivateReportRoute(event, ctx, api.pluginConfig?.ownerTelegramId) &&
+          (authenticatedOwnerCommand || owner || (!ctx?.senderId && !event?.senderId))) &&
         isQuotaReport(event.payload.text)) {
         return;
       }
@@ -929,7 +929,9 @@ export default definePluginEntry({
 
       const body = stripAnswerHeader(event.payload.text).trimStart();
       const finalText = header ? header + "\n\n" + body : body;
-      rememberPrepared(event,ctx,finalText,runId,model,level);
+      if (header.split("\n").some(line=>line.startsWith("M:"))) {
+        rememberPrepared(event,ctx,finalText,runId,model,level);
+      }
       if (finalText === event.payload.text) return;
 
       // Dedupe only when correlation is known. Do not memoize a
