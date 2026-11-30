@@ -45,6 +45,7 @@ function harness(options = {}) {
     execFile: (_file, args, _opts, callback) => {
       executions.push([...args]);
       if (options.failAnalytics && args[0].endsWith("render-limits-analytics")) callback(new Error("synthetic renderer failure"));
+      else if (options.failQuota && args[0].endsWith("render-limits-png")) callback(new Error("synthetic quota renderer failure"));
       else callback(null, "", "");
     },
     randomUUID: () => "synthetic",
@@ -588,4 +589,20 @@ test("ordinary replies without model evidence do not fabricate M", async () => {
   const r = await h.on("message_sending",ev,ctx);
   assert.match(r.content,/^5h:/u);
   assert.doesNotMatch(r.content,/(?:^|\n)M:/u);
+});
+
+
+test("failed quota PNG render or delivery retains all private window lines without M", async () => {
+  for (const options of [{failQuota:true},{failDelivery:"limits-synthetic"}]) {
+    const h = harness({...options,cache:windowCache()});
+    const ctx = directLimits("quota");
+    await h.on("llm_input",{provider:"openai",model:"old-model",runId:"previous"},
+      {sessionKey:ctx.sessionKey});
+    const r = await h.command("limits",ctx);
+    assert.match(r.text,/^5h:.*\nW:.*\nQ\[monthly\]:.*\n\n📊/u);
+    assert.match(r.text,/⚠️/u);
+    assert.doesNotMatch(r.text,/(?:^|\n)M:/u);
+    assert.equal(await h.on("message_sending",{metadata:{channel:"telegram"},content:r.text},ctx),undefined);
+    assert.equal(await h.on("reply_payload_sending",{channel:"telegram",kind:"final",payload:{text:r.text}},ctx),undefined);
+  }
 });
