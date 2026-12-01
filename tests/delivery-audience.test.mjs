@@ -64,9 +64,14 @@ function harness(options = {}) {
   vm.runInNewContext(body, context, { timeout: 2000 });
   const hooks = new Map();
   const commands = new Map();
+  const subscriptions = new Map();
   const api = {
     pluginConfig: { ownerTelegramId: OWNER, ...options.pluginConfig },
     logger: { warn() {} },
+    ...(options.noAgentEvents ? {} : {agent:{events:{registerAgentEventSubscription(subscription) {
+      assert.equal(subscriptions.has(subscription.id),false);
+      subscriptions.set(subscription.id,subscription);
+    }}}}),
     runtime: { channel: { outbound: { loadAdapter: async () => ({ sendMedia: async (params) => {
       if (options.failDelivery && params.mediaUrl.includes(options.failDelivery)) throw new Error("synthetic delivery failure");
       sent.push(params);
@@ -80,6 +85,11 @@ function harness(options = {}) {
   context.pluginEntry.register(api);
   return {
     api, sent, executions,
+    async agentEvent(event) {
+      for (const subscription of subscriptions.values()) {
+        if (subscription.streams.includes(event.stream)) await subscription.handle(event,{});
+      }
+    },
     on: (name, event, ctx) => {
       assert.ok(hooks.has(name), "Missing hook: " + name);
       return hooks.get(name)(event, ctx);
@@ -774,4 +784,68 @@ test("known non-OpenAI route suppresses quota even when W is on, OpenAI fallback
   const direct="agent:main:telegram:direct:"+OWNER;
   const localDirect=await h.on("reply_payload_sending",{...event,sessionKey:direct,runId:"direct-local",usageState:{resolvedRef:"local/qwen"}},{channelId:"telegram",sessionKey:direct,runId:"direct-local"});
   assert.match(localDirect.payload.text,/^M:\*\*local\/qwen\*\*/u);
+});
+
+
+test("Codex turn_starting provides the submitted effort before native direct delivery",async()=>{
+  const h=harness({cache:windowCache()});
+  const sessionKey="agent:main:telegram:direct:"+OWNER;
+  const runId="codex-direct";
+  const ctx={channelId:"telegram",sessionKey};
+  const identity={runId,provider:"openai",model:"gpt-6.2-sol"};
+  await h.on("llm_input",identity,ctx);
+  const event={stream:"codex_app_server.lifecycle",runId,sessionKey,ts:Date.now(),
+    data:{phase:"turn_starting",model:identity.model,effort:"medium",collaborationEffort:"medium"}};
+  await h.agentEvent(event);
+  const native=await h.on("message_sending",{to:OWNER,content:"Answer"},ctx);
+  assert.match(native.content,/^5h:.*\nW:.*\nQ\[monthly\]:.*\n\nM:gpt\*\*\u200b-6\.2-sol\*\*-Medium\./u);
+  // R5's observed live order: output arrives after the message and has no effort.
+  await h.on("llm_output",identity,ctx);
+  const late=await h.on("message_sending",{to:OWNER,content:"Answer"},ctx);
+  assert.match(late.content,/-Medium\./u);
+});
+
+test("Codex effort event requires matching run, session, model and consistent submitted effort",async()=>{
+  const h=harness();
+  const sessionKey="agent:main:telegram:direct:"+OWNER;
+  const ctx={channelId:"telegram",sessionKey};
+  const identity={runId:"codex-check",provider:"openai",model:"gpt-6.2-sol"};
+  await h.on("llm_input",identity,ctx);
+  const valid={stream:"codex_app_server.lifecycle",runId:identity.runId,sessionKey,ts:Date.now(),
+    data:{phase:"turn_starting",model:identity.model,effort:"high",collaborationEffort:"high"}};
+  for(const event of [
+    {...valid,runId:"unobserved"},
+    {...valid,sessionKey:SESSION},
+    {...valid,sessionKey:undefined},
+    {...valid,ts:Date.now()-10000},
+    {...valid,data:{...valid.data,model:"gpt-6.2-astra"}},
+    {...valid,data:{...valid.data,collaborationEffort:"low"}},
+    {...valid,data:{...valid.data,phase:"turn_finished"}},
+    {...valid,data:{...valid.data,effort:null,collaborationEffort:null}},
+    {...valid,data:{...valid.data,effort:"invented",collaborationEffort:"invented"}}
+  ]){
+    await h.agentEvent(event);
+    const r=await h.on("message_sending",{to:OWNER,content:"Answer"},ctx);
+    assert.match(r.content,/-\?\./u);
+  }
+  await h.agentEvent({...valid,ts:Date.now(),data:{...valid.data,effort:"none",collaborationEffort:"none"}});
+  const off=await h.on("message_sending",{to:OWNER,content:"Answer"},ctx);
+  assert.match(off.content,/-Off\./u);
+  await h.on("llm_input",{...identity,runId:"next-codex"},ctx);
+  await h.agentEvent(valid);
+  const next=await h.on("message_sending",{to:OWNER,content:"Answer"},ctx);
+  assert.match(next.content,/-\?\./u);
+});
+
+test("Codex lifecycle effort cannot attach to a local model and absent subscription API is safe",async()=>{
+  for(const noAgentEvents of [false,true]){
+    const h=harness({noAgentEvents});
+    const ctx={channelId:"telegram",sessionKey:SESSION};
+    const identity={runId:"local-run",provider:"local",model:"qwen"};
+    await h.on("llm_input",identity,ctx);
+    await h.agentEvent({stream:"codex_app_server.lifecycle",runId:identity.runId,sessionKey:SESSION,ts:Date.now(),
+      data:{phase:"turn_starting",model:"qwen",effort:"high"}});
+    const r=await h.on("message_sending",{content:"Answer"},ctx);
+    assert.match(r.content,/^M:\*\*local\/qwen\*\*-\?\.\n\nAnswer$/u);
+  }
 });
