@@ -12,7 +12,7 @@ openclaw config set plugins.entries.telegram-response-header.config.ownerTelegra
 
 Replace the example ID. Use your bot's /whoami command or Telegram's own account tools to find your ID.
 
-The owner ID protects private `/limits`. Any identifiable Telegram forum-topic participant can modify that topic's W/M settings using `/header`. All quota windows (5h, W for weekly, and Q[label] for other windows) are shared on ordinary replies when W is enabled, including previously saved W-on settings. By default W is off, M is on. Unidentified or contradictory topic routing suppresses both lines. `/header` command responses and private `/limits` reports carry no model header. The W setting toggles all quota lines.
+The owner ID protects private `/limits`. Any identifiable Telegram forum-topic participant can modify that topic's W/M settings using `/header`. All quota windows (5h, W for weekly, and Q[label] for other windows) are shared on ordinary replies when W is enabled, including previously saved W-on settings. By default W is off, M is on in forum topics. The verified owner's direct chat enables both blocks by default; other private chats do not inherit owner quotas. Known non-OpenAI model replies omit the quota block even with W enabled. The stored topic preference is retained for later OpenAI replies. Unidentified or contradictory topic routing suppresses both lines. `/header` command responses and private `/limits` reports carry no model header. The W setting toggles all quota lines.
 The owner ID is never stored in the repository.
 
 ## Optional
