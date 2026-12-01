@@ -180,7 +180,7 @@ function modelLineWithVersion(model, timestamp = true, api, level = "?") {
   const name = String(model).replace(/^openai\//u,"");
   const display = name.startsWith("gpt-") ? "gpt**\u200b" + name.slice(3) + "**" : "**" + name + "**";
   return "M:" + display + "-" + level + "." +
-    (timestamp ? " **Upd** " + formatLocalTime(new Date(),api) : "");
+    (timestamp && quotaMatchesModel(model) ? " **Upd** " + formatLocalTime(new Date(),api) : "");
 }
 
 // Retain only the generated model line and routing metadata, never reply bodies.
@@ -197,7 +197,7 @@ function preparedKey(event,ctx,text) {
   const line = raw.trimStart().split(/\r?\n/u).find(l=>l.startsWith("M:"));
   if (!line) return null;
   const canonical = line.replace(/\*\*/gu,"").replace(/\u200b/gu,"").replace(/[ \t]+/gu," ").trim();
-  if (!/^M:\S+-(?:Off|Minimal|Low|Medium|High|XHigh|Max|Ultra|Adaptive|\?)\. Upd \d{2}\.\d{2} \d{2}:\d{2}$/u.test(canonical)) return null;
+  if (!/^M:\S+-(?:Off|Minimal|Low|Medium|High|XHigh|Max|Ultra|Adaptive|\?)\.(?: Upd \d{2}\.\d{2} \d{2}:\d{2})?$/u.test(canonical)) return null;
   return session + "\u0000" + canonical;
 }
 
@@ -758,6 +758,36 @@ export default definePluginEntry({
     // message in a shared Telegram group or topic.
     const replyAudience = createReplyAudienceTracker();
     const topicHeaderStore = createTopicHeaderStore(HEADER_TOPICS_FILE);
+    // Temporary, opt-in metadata-only investigation of the native direct
+    // delivery path. Remove before publishing the release.
+    let traceUntil = 0, traceCount = 0;
+    void readFile(path.join(os.homedir(), ".openclaw", "telegram-response-header-trace-until"), "utf8")
+      .then(value => {
+        const expires = Number(value.trim());
+        if (Number.isFinite(expires) && expires > Date.now() && expires <= Date.now() + 15*60*1000) traceUntil = expires;
+      }).catch(() => {});
+    function trace(stage,event,ctx,extra = {}) {
+      if (Date.now() >= traceUntil || traceCount >= 160) return;
+      try {
+        const key = String(ctx?.sessionKey ?? event?.sessionKey ?? "");
+        const clean = value => typeof value === "string" ? value.slice(0,160) : undefined;
+        const run = clean(event?.runId ?? ctx?.runId);
+        const row = {
+          stage, run, scope: key.includes(":telegram:direct:") ? "direct" :
+            key.includes(":telegram:group:") ? "group" : "unknown",
+          sessionPresent: Boolean(key),
+          conflictingRun: Boolean(event?.runId && ctx?.runId && event.runId !== ctx.runId),
+          ref: clean(observedRef(event)),
+          effort: normalizeThinking(event?.reasoningEffort),
+          usageRef: clean(observedRef(event?.usageState)),
+          usageEffort: normalizeThinking(event?.usageState?.reasoningEffort),
+          kind: clean(event?.kind),
+          ...extra,
+        };
+        traceCount++;
+        api.logger?.info?.("HEADER_METADATA_TRACE " + JSON.stringify(row));
+      } catch {}
+    }
     api.on("message_received", (event, ctx) => replyAudience.remember(event, ctx));
     api.on("before_dispatch", (event, ctx) => replyAudience.remember(event, ctx));
 
@@ -815,12 +845,14 @@ export default definePluginEntry({
     // subsequent fallback attempt overwrites the same session's observation.
     // Only metadata is retained, never the prompt or conversation history.
     api.on("llm_input", (event, ctx) => {
+      trace("llm_input",event,ctx);
       if (event.runId) thinkingByRun.delete(event.runId);
       rememberModel(event,ctx,"input");
       cleanupMaps();
     });
 
     api.on("llm_output", (event, ctx) => {
+      trace("llm_output",event,ctx);
       if (observationIdentity(event,ctx)) {
         rememberModel(event,ctx,"output");
         rememberThinking(event);
@@ -857,6 +889,7 @@ export default definePluginEntry({
       const runId = prepared?.runId ?? observation?.runId ?? ctx?.runId ?? event?.runId;
       const knownLevel = thinkingForReply(event,runId,observed);
       const level = knownLevel !== "?" ? knownLevel : prepared?.level ?? "?";
+      trace("message_sending",event,ctx,{observed,level,correlatedRun:runId,prepared:Boolean(prepared),observationPhase:observation?.phase});
       const header = await renderTopicReplyHeader({
         api, event, ctx, store: topicHeaderStore, model:observed,
         modelLine: () => observed !== "?" ? modelLineWithVersion(observed,true,api,level) : "",
@@ -870,12 +903,14 @@ export default definePluginEntry({
     // model_call_ended hook fires. Capture the active model early; the latest
     // model_call_started event wins if the runtime falls back.
     api.on("model_call_started", (event, ctx) => {
+      trace("model_call_started",event,ctx);
       if (event.runId) thinkingByRun.delete(event.runId);
       rememberModel(event,ctx,"started");
       cleanupMaps();
     });
 
     api.on("model_call_ended", (event, ctx) => {
+      trace("model_call_ended",event,ctx);
       if (event.outcome === "completed" || event.outcome === "error") {
         rememberModel(event,ctx,event.outcome === "completed" ? "ended" : "error");
       }
@@ -934,12 +969,14 @@ export default definePluginEntry({
       const runId = event.runId || ctx?.runId;
       cleanupMaps();
 
+      trace("reply_payload_sending",event,ctx,{alreadyPrefixed:Boolean(runId && prefixedRuns.has(runId))});
       if (runId && prefixedRuns.has(runId)) {
         return;
       }
 
       const model = resolveActualModel(event, runId, ctx);
       const level = thinkingForReply(event,runId,model);
+      trace("reply_payload_resolved",event,ctx,{observed:model,level,correlatedRun:runId});
       if (observedRef(event.usageState) && model !== "?") {
         rememberModel({resolvedRef:model,runId,sessionKey:event.sessionKey},ctx,"reply");
         if (normalizeThinking(event.usageState?.reasoningEffort) !== "?") {
