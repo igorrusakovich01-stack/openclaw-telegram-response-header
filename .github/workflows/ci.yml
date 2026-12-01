@@ -32,21 +32,32 @@ jobs:
       - name: Run checks
         run: bash scripts/check.sh
 
-  upstream-latest:
-    name: Probe latest OpenClaw plugin API (best effort)
+  upstream-compatibility:
+    name: OpenClaw plugin install probe (${{ matrix.openclaw }})
+    strategy:
+      fail-fast: false
+      matrix:
+        openclaw: ["2026.10.4", "2026.10.7", "2026.10.9", "latest"]
     runs-on: ubuntu-26.04
+    env:
+      OPENCLAW_VERSION: ${{ matrix.openclaw }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
           package-manager-cache: false
-      - name: Install upstream latest
-        run: npm install -g openclaw@latest
-      - name: Show upstream version
-        run: openclaw --version
-      - name: Install and inspect local plugin
+      - name: Install OpenClaw
+        run: npm install -g "openclaw@$OPENCLAW_VERSION"
+      - name: Show and verify upstream version
+        run: |
+          openclaw --version
+          if [[ "$OPENCLAW_VERSION" != latest ]]; then
+            openclaw --version | grep -F "$OPENCLAW_VERSION"
+          fi
+      - name: Install, enable and inspect local plugin
         run: |
           openclaw plugins install --link "$GITHUB_WORKSPACE/plugin" --force --accept-capabilities
+          openclaw plugins enable telegram-response-header --accept-capabilities
           openclaw plugins inspect telegram-response-header --runtime --json > /tmp/telegram-header-inspect.json
-          node -e 'const r=require("/tmp/telegram-header-inspect.json"); if(!r.plugin || r.plugin.id!=="telegram-response-header") process.exit(1);'
+          node -e 'const r=require("/tmp/telegram-header-inspect.json"); const p=r.plugin; if(!p || p.id!=="telegram-response-header" || p.enabled!==true || p.version!==require("./plugin/package.json").version) process.exit(1);'
