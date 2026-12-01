@@ -45,6 +45,7 @@ function harness(options = {}) {
     execFile: (_file, args, _opts, callback) => {
       executions.push([...args]);
       if (options.failAnalytics && args[0].endsWith("render-limits-analytics")) callback(new Error("synthetic renderer failure"));
+      else if (options.failQuota && args[0].endsWith("render-limits-png")) callback(new Error("synthetic quota renderer failure"));
       else callback(null, "", "");
     },
     randomUUID: () => "synthetic",
@@ -63,9 +64,14 @@ function harness(options = {}) {
   vm.runInNewContext(body, context, { timeout: 2000 });
   const hooks = new Map();
   const commands = new Map();
+  const subscriptions = new Map();
   const api = {
     pluginConfig: { ownerTelegramId: OWNER, ...options.pluginConfig },
     logger: { warn() {} },
+    ...(options.noAgentEvents ? {} : {agent:{events:{registerAgentEventSubscription(subscription) {
+      assert.equal(subscriptions.has(subscription.id),false);
+      subscriptions.set(subscription.id,subscription);
+    }}}}),
     runtime: { channel: { outbound: { loadAdapter: async () => ({ sendMedia: async (params) => {
       if (options.failDelivery && params.mediaUrl.includes(options.failDelivery)) throw new Error("synthetic delivery failure");
       sent.push(params);
@@ -79,6 +85,11 @@ function harness(options = {}) {
   context.pluginEntry.register(api);
   return {
     api, sent, executions,
+    async agentEvent(event) {
+      for (const subscription of subscriptions.values()) {
+        if (subscription.streams.includes(event.stream)) await subscription.handle(event,{});
+      }
+    },
     on: (name, event, ctx) => {
       assert.ok(hooks.has(name), "Missing hook: " + name);
       return hooks.get(name)(event, ctx);
@@ -129,14 +140,14 @@ test("reply_payload_sending: W/M are shared across participants", async () => {
   const other = await h.on("reply_payload_sending", event("r-other"), {
     channelId: "telegram", runId: "r-other", sessionKey: SESSION,
   });
-  assert.match(owner.payload.text, /^W:\*\*73%\*\*.*\nM:\*\*openai\/demo-model\*\*/);
+  assert.match(owner.payload.text, /^W:\*\*73%\*\*.*\n\nM:\*\*demo-model\*\*-\?\./);
   // The actual observed model must retain the documented update timestamp.
-  assert.match(owner.payload.text, /M:\*\*openai\/demo-model\*\* upd \d{2}\.\d{2} \d{2}:\d{2}/);
-  assert.match(other.payload.text, /M:\*\*openai\/demo-model\*\* upd \d{2}\.\d{2} \d{2}:\d{2}/);
+  assert.match(owner.payload.text, /M:\*\*demo-model\*\*-\?\. \*\*Upd\*\* \d{2}\.\d{2} \d{2}:\d{2}/);
+  assert.match(other.payload.text, /M:\*\*demo-model\*\*-\?\. \*\*Upd\*\* \d{2}\.\d{2} \d{2}:\d{2}/);
   assert.match(other.payload.text, /^W:\*\*73%\*\*/);
 });
 
-test("version 6.2 is explicit for observed model and no version is invented for aliases", async () => {
+test("agreed compact observed model format omits provider prefix and duplicate version", async () => {
   const h = harness();
   await h.command("header", ownerTopicCommand("w on"));
   await incoming(h, OWNER, "v-owner");
@@ -150,7 +161,7 @@ test("version 6.2 is explicit for observed model and no version is invented for 
 
   assert.match(owner.payload.text, /^W:/);
   assert.match(owner.payload.text,
-    /M:\*\*openai\/gpt-6\.2-sol\*\* · v6\.2 upd \d{2}\.\d{2} \d{2}:\d{2}/);
+    /M:gpt\*\*\u200b-6\.2-sol\*\*-\?\. \*\*Upd\*\* \d{2}\.\d{2} \d{2}:\d{2}/);
 
   const other = await h.on("reply_payload_sending", {
     kind: "final", channel: "telegram", runId: "v-other",
@@ -158,7 +169,7 @@ test("version 6.2 is explicit for observed model and no version is invented for 
     payload: { text: "Unversioned answer" },
   }, { channelId: "telegram", sessionKey: SESSION, runId: "v-other" });
 
-  assert.match(other.payload.text, /\nM:\*\*openai\/model-alias\*\* upd /);
+  assert.match(other.payload.text, /\n\nM:\*\*model-alias\*\*-\?\. \*\*Upd\*\* /);
   assert.doesNotMatch(other.payload.text, / · v\d/);
   assert.match(other.payload.text, /^W:/);
 });
@@ -175,7 +186,7 @@ test("version 6.2 is explicit in native message_sending model observations", asy
   }, { channelId: "telegram", runId: "v-message", sessionKey: SESSION });
 
   assert.match(result.content,
-    /^M:\*\*openai\/gpt-6\.2-sol\*\* · v6\.2 upd /);
+    /^M:gpt\*\*\u200b-6\.2-sol\*\*-\?\. \*\*Upd\*\* /);
   assert.doesNotMatch(result.content, /^W:/);
 });
 
@@ -199,7 +210,7 @@ test("message_sending: W is shared, stale W is replaced even without sender meta
     { channelId: "telegram", sessionKey: SESSION });
   assert.match(owner.content, /^W:\*\*73%\*\*/);
   assert.match(other.content, /^W:\*\*73%\*\*/);
-  assert.equal(unknown.content, "W:**73%** [synthetic]\nM:**openai/demo-model**\n\nUnknown answer");
+  assert.equal(unknown.content, "W:**73%** [synthetic]\n\nUnknown answer");
 });
 
 test("default W off, M on; any topic participant can change, but unknown origins cannot", async () => {
@@ -243,7 +254,7 @@ test("default W off, M on; any topic participant can change, but unknown origins
     usageState: { resolvedRef: "openai/gpt-6.2-sol" },
     payload: { text: "Hello" },
   }, { channelId: "telegram", sessionKey: SESSION, runId: "default-owner" });
-  assert.match(result.payload.text, /^M:\*\*openai\/gpt-6\.2-sol\*\* · v6\.2/);
+  assert.match(result.payload.text, /^M:gpt\*\*\u200b-6\.2-sol\*\*-\?\./);
   assert.doesNotMatch(result.payload.text, /W:/);
 });
 
@@ -321,6 +332,7 @@ test("topic-off setting also suppresses message_sending headers across models", 
 test("numeric channelId target does not hide Telegram delivery", async () => {
   const h = harness();
   await incoming(h, OTHER, "numeric-channel");
+  await h.on("llm_input", {provider:"openai", model:"demo-model", runId:"numeric-channel"}, {sessionKey:SESSION});
   const result = await h.on("message_sending", {
     metadata: { channel: "telegram" },
     content: "Reply for topic",
@@ -350,7 +362,7 @@ test("report-shaped replies from unknown or other senders never bypass W privacy
     metadata: { channel: "telegram" }, content: report,
   }, { channelId: "telegram", sessionKey: SESSION });
   assert.ok(normalUnknown);
-  assert.equal(normalUnknown.content, "M:**—**\n\n📊 Usage data");
+  assert.equal(normalUnknown.content, "📊 Usage data");
 
   const normalOther = await h.on("message_sending", {
     metadata: { channel: "telegram" }, content: report,
@@ -365,7 +377,7 @@ test("report-shaped replies from unknown or other senders never bypass W privacy
     payload: { text: report },
   }, { channelId: "telegram", runId: "r-report-other", sessionKey: SESSION });
   assert.ok(deliveryOther);
-  assert.equal(deliveryOther.payload.text, "M:**—**\n\n📊 Usage data");
+  assert.equal(deliveryOther.payload.text, "📊 Usage data");
 });
 
 test("explicit authenticated owner /limits report retains its command header", async () => {
@@ -401,7 +413,7 @@ test("native delivery without sender or runId shares W across agents and keeps t
   const r = await h.on("message_sending", event, { channelId: "telegram" });
   assert.match(r.content, /^W:\*\*73%\*\*/);
   const other = await h.on("message_sending", {...event, threadId: 18}, {channelId: "telegram"});
-  assert.doesNotMatch(other.content, /^W:/);
+  assert.doesNotMatch(other?.content ?? event.content, /^W:/);
   const conflict = await h.on("message_sending", {...event, threadId: 18, content: "W:old\nAnswer"}, {channelId:"telegram",sessionKey:SESSION});
   assert.equal(conflict.content, "Answer");
 });
@@ -443,7 +455,7 @@ test("limits sends all three private PNGs, using configured timezone for both re
     assert.equal(item.to,OWNER);
     assert.equal(item.accountId,"test-account");
     assert.match(item.text, /~01\.01 09:00/);
-    assert.match(item.text, /M:\*\*—\*\* \(no LLM call\)/);
+    assert.doesNotMatch(item.text, /(?:^|\n)M:/);
   }
   assert.equal(h.executions.length,2);
   assert.equal(h.executions[0].at(-1),"Asia/Tokyo");
@@ -467,7 +479,7 @@ test("limits modes select only the requested private image and users/help make n
 
 test("every limits mode rejects non-owner and group callers before private rendering", async () => {
   const h = harness();
-  for (const mode of ["","quota","projects","topics","users"]) {
+  for (const mode of ["","quota","projects","topics","users","text"]) {
     for (const ctx of [ownerTopicCommand(mode,OWNER),ownerTopicCommand(mode,OTHER),directLimits(mode,OTHER),{...directLimits(mode),isAuthorizedSender:false}]) {
       assert.match((await h.command("limits",ctx)).text,/available only to the authorized owner/);
     }
@@ -496,4 +508,379 @@ test("invalid explicit zone falls back to valid environment; W reset uses epoch"
   assert.match(r.content,/~01\.07 08:00/);
   await h.command("limits",directLimits("quota"));
   assert.equal(h.executions[0].at(-1),"America/New_York");
+});
+
+
+function windowCache(labels = ["5h", "week", "monthly"]) {
+  const now = Date.now();
+  const windows = labels.map(label => {
+    const durationMs = label === "5h" ? 18000000 : label === "week" ? 604800000 : 2592000000;
+    const usedPercent = label === "5h" ? 0 : label === "week" ? 12 : 60;
+    return { label, usedPercent, remainingPercent: 100 - usedPercent,
+      durationMs, resetAt: now + durationMs / 2 };
+  });
+  return { schemaVersion: 2, complete: labels.includes("week"),
+    configuredCount: 1, availableCount: 1, errors: [], cacheGeneratedAt: now,
+    subscriptions: [{profileId:"openai:example",plan:"example",windows}],
+    quotaWindows: windows.map(w => ({label:w.label,comparable:true,
+      remainingPercent:w.remainingPercent,earliestResetAt:w.resetAt})) };
+}
+
+test("all private reports and text carry every window, never a model placeholder", async () => {
+  const h = harness({cache:windowCache(),pluginConfig:{timeZone:"UTC"}});
+  await h.command("limits",directLimits());
+  assert.equal(h.sent.length,3);
+  const t = await h.command("limits",directLimits("text"));
+  for (const body of [...h.sent.map(s=>s.text), t.text]) {
+    assert.match(body,/^5h:\*\*≈100%\*\*.*\nW:\*\*88%\*\*.*\nQ\[monthly\]:\*\*40%\*\*/u);
+    assert.doesNotMatch(body,/(?:^|\n)M:/u);
+  }
+  for (const name of ["message_sending","reply_payload_sending"]) {
+    const body = h.sent[0].text;
+    const ev = name === "message_sending" ? {metadata:{channel:"telegram"},content:body} :
+      {channel:"telegram",kind:"final",payload:{text:body}};
+    assert.equal(await h.on(name,ev,directLimits()),undefined);
+  }
+});
+
+test("short-only subscription does not invent a weekly quota", async () => {
+  const h = harness({cache:windowCache(["5h"])});
+  await h.command("limits",directLimits("quota"));
+  assert.match(h.sent[0].text,/^5h:\*\*≈100%\*\*/u);
+  assert.doesNotMatch(h.sent[0].text,/(?:^|\n)(?:W|M):/u);
+});
+
+test("stale or incomparable windows never expose aggregate percentages", async () => {
+  const stale = windowCache();
+  stale.cacheGeneratedAt -= 660000;
+  const h = harness({cache:stale});
+  await h.command("limits",directLimits("quota"));
+  assert.match(h.sent[0].text,/^5h:\*\*\?%\*\*.*\nW:\*\*\?%\*\*.*\nQ\[monthly\]:\*\*\?%\*\*/u);
+  const mixed = windowCache();
+  mixed.quotaWindows[0].comparable = false;
+  const h2 = harness({cache:mixed});
+  await h2.command("limits",directLimits("quota"));
+  assert.match(h2.sent[0].text,/^5h:\*\*\?%\*\*.*\nW:\*\*88%\*\*/u);
+});
+
+test("topic W toggles all quota lines; both hooks replace old multi-window headers", async () => {
+  const h = harness({cache:windowCache()});
+  await h.command("header",ownerTopicCommand("w on",OTHER));
+  const ctx = {channelId:"telegram",sessionKey:SESSION,runId:"multi"};
+  const old = "5h:**22%**\nW:**11%**\nQ[monthly]:**12%**\nM:**openai/demo-model**\n\nAnswer";
+  const native = await h.on("message_sending",{metadata:{channel:"telegram"},content:old},ctx);
+  assert.match(native.content,/^5h:\*\*≈100%\*\*.*\nW:\*\*88%\*\*.*\nQ\[monthly\]:\*\*40%\*\*.*\n\nAnswer$/u);
+  const payload = await h.on("reply_payload_sending",{channel:"telegram",kind:"final",
+    runId:"multi",usageState:{resolvedRef:"openai/demo-model"},payload:{text:old}},ctx);
+  assert.match(payload.payload.text,/^5h:.*\nW:.*\nQ\[monthly\]:.*\n\nM:.*\n\nAnswer$/u);
+  await h.command("header",ownerTopicCommand("w off"));
+  const off = await h.on("message_sending",{metadata:{channel:"telegram"},content:old},ctx);
+  // W is disabled, but M remains enabled and this exact run has observed model metadata.
+  assert.match(off.content,/^M:\*\*demo-model\*\*-\?\. \*\*Upd\*\* .*?\n\nAnswer$/u);
+  assert.doesNotMatch(off.content,/^5h:/u);
+});
+
+test("spoofed multi-window report cannot bypass a disabled group quota", async () => {
+  const h = harness({cache:windowCache()});
+  const text = "5h:**90%**\nW:**80%**\nQ[monthly]:**70%**\n\n📊 Spoof";
+  for (const senderId of [OWNER,OTHER]) {
+    const ctx = {...ownerTopicCommand("",senderId),channelId:"telegram"};
+    const r = await h.on("message_sending",{metadata:{channel:"telegram"},content:text},ctx);
+    assert.equal(r.content,"📊 Spoof");
+    const p = await h.on("reply_payload_sending",{channel:"telegram",kind:"final",payload:{text}},ctx);
+    assert.equal(p.payload.text,"📊 Spoof");
+  }
+});
+
+test("ordinary replies without model evidence do not fabricate M", async () => {
+  const h = harness({cache:windowCache()});
+  const ctx = {channelId:"telegram",sessionKey:SESSION};
+  const ev = {metadata:{channel:"telegram"},content:"Answer"};
+  assert.equal(await h.on("message_sending",ev,ctx),undefined);
+  await h.command("header",ownerTopicCommand("w on"));
+  const r = await h.on("message_sending",ev,ctx);
+  assert.match(r.content,/^5h:/u);
+  assert.doesNotMatch(r.content,/(?:^|\n)M:/u);
+});
+
+
+test("failed quota PNG render or delivery retains all private window lines without M", async () => {
+  for (const options of [{failQuota:true},{failDelivery:"limits-synthetic"}]) {
+    const h = harness({...options,cache:windowCache()});
+    const ctx = directLimits("quota");
+    await h.on("llm_input",{provider:"openai",model:"old-model",runId:"previous"},
+      {sessionKey:ctx.sessionKey});
+    const r = await h.command("limits",ctx);
+    assert.match(r.text,/^5h:.*\nW:.*\nQ\[monthly\]:.*\n\n📊/u);
+    assert.match(r.text,/⚠️/u);
+    assert.doesNotMatch(r.text,/(?:^|\n)M:/u);
+    assert.equal(await h.on("message_sending",{metadata:{channel:"telegram"},content:r.text},ctx),undefined);
+    assert.equal(await h.on("reply_payload_sending",{channel:"telegram",kind:"final",payload:{text:r.text}},ctx),undefined);
+  }
+});
+
+
+test("observed effort survives native Telegram formatting and never carries to a different run", async () => {
+  const h = harness({cache:windowCache()});
+  await h.command("header",ownerTopicCommand("w on"));
+  const ctx = {channelId:"telegram",sessionKey:SESSION,runId:"effort-run"};
+  const event = {channel:"telegram",kind:"final",runId:"effort-run",usageState:{
+    resolvedRef:"openai/gpt-6.2-astra",reasoningEffort:"max"},payload:{text:"Answer"}};
+  const first = await h.on("reply_payload_sending",event,ctx);
+  assert.match(first.payload.text,/^5h:.*\nW:.*\nQ\[monthly\]:.*\n\nM:gpt\*\*\u200b-6\.2-astra\*\*-Max\. \*\*Upd\*\* \d{2}\.\d{2} \d{2}:\d{2}\n\nAnswer$/u);
+  const transformed = first.payload.text.replace(/\*\*/gu,"") + "\nFooter";
+  const native = await h.on("message_sending",{metadata:{channel:"telegram"},content:transformed},
+    {channelId:"telegram",sessionKey:SESSION});
+  assert.match(native.content,/M:gpt\*\*\u200b-6\.2-astra\*\*-Max\. \*\*Upd\*\*/u);
+  assert.match(native.content,/\n\nAnswer\nFooter$/u);
+  const different = await h.on("reply_payload_sending",{...event,runId:"other",usageState:{
+    resolvedRef:"openai/gpt-6.2-astra"}},{...ctx,runId:"other"});
+  assert.match(different.payload.text,/M:gpt\*\*\u200b-6\.2-astra\*\*-\?\./u);
+});
+
+test("reasoning effort from llm_output is correlated by run and actual model, invalid values stay unknown", async () => {
+  const h = harness();
+  const ctx = {channelId:"telegram",sessionKey:SESSION,runId:"confirmed"};
+  await h.on("llm_output",{runId:"confirmed",provider:"openai",model:"gpt-6.2-sol",reasoningEffort:"medium"},ctx);
+  const native = await h.on("message_sending",{metadata:{channel:"telegram"},content:"Answer"},ctx);
+  assert.match(native.content,/^M:gpt\*\*\u200b-6\.2-sol\*\*-Medium\. \*\*Upd\*\*/u);
+  const event = {channel:"telegram",kind:"final",runId:"confirmed",usageState:{
+    resolvedRef:"openai/gpt-6.2-astra",reasoningEffort:"invented"},payload:{text:"Answer"}};
+  const result = await h.on("reply_payload_sending",event,ctx);
+  assert.match(result.payload.text,/^M:gpt\*\*\u200b-6\.2-astra\*\*-\?\./u);
+});
+
+test("private text report survives delivery with missing sender metadata only to exact owner", async () => {
+  const h = harness({cache:windowCache()});
+  const result = await h.command("limits",directLimits("text"));
+  const event = {metadata:{channel:"telegram"},content:result.text,to:OWNER};
+  const ctx = {channelId:"telegram",sessionKey:"agent:main:telegram:direct:"+OWNER};
+  assert.equal(await h.on("message_sending",event,ctx),undefined);
+  assert.equal(await h.on("reply_payload_sending",{channel:"telegram",kind:"final",payload:{text:result.text}},ctx),undefined);
+  const other = await h.on("message_sending",{...event,to:OTHER},{channelId:"telegram",sessionKey:"agent:main:telegram:direct:"+OTHER});
+  assert.doesNotMatch(other.content,/^5h:/u);
+  const conflict = await h.on("message_sending",{...event,to:"-100123"},ctx);
+  assert.doesNotMatch(conflict.content,/^5h:/u);
+});
+
+
+test("embedded local model call metadata survives group dispatch without llm hooks or usageState", async () => {
+  const h = harness();
+  await h.command("header",ownerTopicCommand("w on"));
+  const ctx = {channelId:"telegram",sessionKey:SESSION,runId:"local-run"};
+  const modelCall = {runId:"local-run",sessionKey:SESSION,callId:"call-1",provider:"local-provider",model:"local-27b"};
+  await h.on("model_call_started",modelCall,{});
+  await h.on("model_call_ended",{...modelCall,outcome:"completed"},{});
+  const first = await h.on("reply_payload_sending",{channel:"telegram",kind:"final",runId:"local-run",sessionKey:SESSION,payload:{text:"Answer"}},{channelId:"telegram"});
+  assert.match(first.payload.text,/^M:\*\*local-provider\/local-27b\*\*-\?\.\n\nAnswer$/u);
+  const handedOff = await h.on("message_sending",{to:"-100123",threadId:17,content:first.payload.text.replace(/\*\*/gu,"")},{channelId:"telegram",conversationId:"-100123"});
+  assert.equal(handedOff.content,first.payload.text);
+  const native = await h.on("message_sending",{to:"-100123",threadId:17,content:"Answer"},ctx);
+  assert.match(native.content,/^M:\*\*local-provider\/local-27b\*\*-\?\.\n\nAnswer$/u);
+  assert.doesNotMatch(native.content,/Upd/u);
+  const nativeNoRun = await h.on("message_sending",{to:"-100123",threadId:17,content:"Answer"},{channelId:"telegram",conversationId:"-100123"});
+  assert.match(nativeNoRun.content,/M:\*\*local-provider\/local-27b\*\*-\?\./u);
+  const other = await h.on("message_sending",{content:"Answer",to:"-100123",threadId:18},{channelId:"telegram",runId:"local-run",sessionKey:SESSION.replace(/17$/u,"18")});
+  assert.equal(other,undefined);
+});
+
+test("model fallback overwrites failed attempt, ignores late old call and keeps exact run identity",async()=>{
+  const h=harness();
+  const ctx={channelId:"telegram",sessionKey:SESSION,runId:"fallback-run"};
+  const old={sessionKey:SESSION,runId:"fallback-run",callId:"old",provider:"openai",model:"gpt-6.2-sol"};
+  const next={...old,callId:"new",provider:"local",model:"qwen"};
+  await h.on("model_call_started",old,{});
+  await h.on("model_call_ended",{...old,outcome:"error"},{});
+  assert.equal(await h.on("message_sending",{content:"Answer"},ctx),undefined);
+  await h.on("model_call_started",next,{});
+  await h.on("model_call_ended",{...old,outcome:"completed"},{});
+  await h.on("model_call_ended",{...next,outcome:"completed"},{});
+  const r=await h.on("message_sending",{content:"Answer"},ctx);
+  assert.match(r.content,/^M:\*\*local\/qwen\*\*-\?\./u);
+  assert.equal(await h.on("message_sending",{content:"Answer"},{...ctx,runId:"unobserved"}),undefined);
+});
+
+test("resolved reasoning survives repeated delivery hooks without relying on a configured session effort",async()=>{
+  const h=harness();
+  const ctx={channelId:"telegram",sessionKey:SESSION,runId:"repeat"};
+  const e={channel:"telegram",kind:"final",runId:"repeat",sessionKey:SESSION,usageState:{resolvedRef:"openai/gpt-6.2-sol",reasoningEffort:"high"},payload:{text:"Answer"}};
+  const r=await h.on("reply_payload_sending",e,ctx);
+  const transformed=r.payload.text.replace(/\*\*/gu,"");
+  for(let i=0;i<2;i++){
+    const native=await h.on("message_sending",{content:transformed},{channelId:"telegram",sessionKey:SESSION});
+    assert.match(native.content,/^M:gpt\*\*\u200b-6\.2-sol\*\*-High\./u);
+  }
+  const routed=await h.on("message_sending",{content:transformed,to:"-100123",threadId:17},{channelId:"telegram",conversationId:"-100123"});
+  assert.match(routed.content,/^M:gpt\*\*\u200b-6\.2-sol\*\*-High\./u);
+  const exact=await h.on("message_sending",{content:"Answer"},ctx);
+  assert.match(exact.content,/^M:gpt\*\*\u200b-6\.2-sol\*\*-High\./u);
+  const next={runId:"next",provider:"openai",model:"gpt-6.2-sol",sessionKey:SESSION,callId:"new-call"};
+  await h.on("model_call_started",next,{});
+  const fresh=await h.on("message_sending",{content:transformed},{channelId:"telegram",sessionKey:SESSION});
+  assert.match(fresh.content,/^M:gpt\*\*\u200b-6\.2-sol\*\*-\?\./u);
+});
+
+test("skill learning notifications bypass both header hooks even with topic W enabled",async()=>{
+  const h=harness();
+  await h.command("header",ownerTopicCommand("w on"));
+  const ctx={channelId:"telegram",sessionKey:SESSION};
+  const notice='💾 Learned: updated \x60example-skill\x60 (updated guidance). Say "undo" to revert this skill change.';
+  const old="W:**73%**\n\n"+notice;
+  for(const content of [notice,old]){
+    const native=await h.on("message_sending",{content},ctx);
+    assert.equal(native?.content??content,notice);
+    const payload=await h.on("reply_payload_sending",{channel:"telegram",kind:"final",payload:{text:content}},ctx);
+    assert.equal(payload?.payload.text??content,notice);
+  }
+});
+
+
+test("owner direct OpenAI reply includes quota and confirmed effort through session-only delivery",async()=>{
+  const h=harness({cache:windowCache()});
+  const sessionKey="agent:main:telegram:direct:"+OWNER;
+  const ctx={channelId:"telegram",sessionKey,runId:"direct-run"};
+  const modelCall={runId:"direct-run",sessionKey,provider:"openai",model:"gpt-6.2-sol",callId:"call"};
+  await h.on("model_call_started",modelCall,{});
+  await h.on("llm_output",{...modelCall,reasoningEffort:"medium"},ctx);
+  // A later output hook without reasoning data must not erase the observation.
+  await h.on("llm_output",modelCall,ctx);
+  const event={content:"Answer",to:OWNER};
+  const native=await h.on("message_sending",event,{channelId:"telegram",sessionKey});
+  assert.match(native.content,/^5h:.*\nW:.*\nQ\[monthly\]:.*\n\nM:gpt\*\*\u200b-6\.2-sol\*\*-Medium\./u);
+  const route=await h.on("message_sending",event,{channelId:"telegram",conversationId:OWNER});
+  assert.match(route.content,/^5h:.*\nW:.*\nQ\[monthly\]:.*\n\nM:gpt\*\*\u200b-6\.2-sol\*\*-Medium\./u);
+  const first=await h.on("reply_payload_sending",{channel:"telegram",kind:"final",sessionKey,runId:"direct-run",usageState:{resolvedRef:"openai/gpt-6.2-sol",reasoningEffort:"medium"},payload:{text:"Answer"}},ctx);
+  assert.match(first.payload.text,/^5h:.*\nW:.*\nQ\[monthly\]:.*\n\nM:gpt\*\*\u200b-6\.2-sol\*\*-Medium\./u);
+  // A new call must not inherit the previous call's reasoning level.
+  await h.on("model_call_started",{...modelCall,runId:"next-direct",callId:"next-call"},{});
+  const next=await h.on("message_sending",event,{channelId:"telegram",sessionKey});
+  assert.match(next.content,/M:gpt\*\*\u200b-6\.2-sol\*\*-\?\./u);
+});
+
+test("non-owner or conflicting direct destination never inherits owner quotas",async()=>{
+  const h=harness({cache:windowCache()});
+  const sessionKey="agent:main:telegram:direct:"+OTHER;
+  const ctx={channelId:"telegram",sessionKey,runId:"other-direct"};
+  await h.on("llm_output",{runId:"other-direct",provider:"openai",model:"gpt-6.2-sol",reasoningEffort:"medium"},ctx);
+  const event={content:"Answer",to:OTHER};
+  const other=await h.on("message_sending",event,ctx);
+  assert.match(other.content,/^M:/u);
+  assert.doesNotMatch(other.content,/^5h:/u);
+  const conflicting=await h.on("message_sending",event,{channelId:"telegram",sessionKey:"agent:main:telegram:direct:"+OWNER});
+  assert.doesNotMatch(conflicting?.content??event.content,/^5h:/u);
+});
+
+test("known non-OpenAI route suppresses quota even when W is on, OpenAI fallback restores it",async()=>{
+  const h=harness({cache:windowCache()});
+  await h.command("header",ownerTopicCommand("w on"));
+  const ctx={channelId:"telegram",sessionKey:SESSION};
+  const event={channel:"telegram",kind:"final",sessionKey:SESSION,payload:{text:"Answer"}};
+  const local=await h.on("reply_payload_sending",{...event,runId:"local",usageState:{resolvedRef:"local/qwen"}},{...ctx,runId:"local"});
+  assert.match(local.payload.text,/^M:\*\*local\/qwen\*\*/u);
+  const native=await h.on("message_sending",{content:local.payload.text},ctx);
+  assert.doesNotMatch(native?.content??local.payload.text,/^5h:/u);
+  const cloud=await h.on("reply_payload_sending",{...event,runId:"cloud",usageState:{resolvedRef:"openai/gpt-6.2-sol",reasoningEffort:"medium"}},{...ctx,runId:"cloud"});
+  assert.match(cloud.payload.text,/^5h:.*\nW:.*\nQ\[monthly\]:.*\n\nM:gpt/u);
+  const direct="agent:main:telegram:direct:"+OWNER;
+  const localDirect=await h.on("reply_payload_sending",{...event,sessionKey:direct,runId:"direct-local",usageState:{resolvedRef:"local/qwen"}},{channelId:"telegram",sessionKey:direct,runId:"direct-local"});
+  assert.match(localDirect.payload.text,/^M:\*\*local\/qwen\*\*/u);
+});
+
+
+test("Codex turn_starting provides the submitted effort before native direct delivery",async()=>{
+  const h=harness({cache:windowCache()});
+  const sessionKey="agent:main:telegram:direct:"+OWNER;
+  const runId="codex-direct";
+  const ctx={channelId:"telegram",sessionKey};
+  const identity={runId,provider:"openai",model:"gpt-6.2-sol"};
+  await h.on("llm_input",identity,ctx);
+  const event={stream:"codex_app_server.lifecycle",runId,sessionKey,ts:Date.now(),
+    data:{phase:"turn_starting",model:identity.model,effort:"medium",collaborationEffort:"medium"}};
+  await h.agentEvent(event);
+  const native=await h.on("message_sending",{to:OWNER,content:"Answer"},ctx);
+  assert.match(native.content,/^5h:.*\nW:.*\nQ\[monthly\]:.*\n\nM:gpt\*\*\u200b-6\.2-sol\*\*-Medium\./u);
+  // R5's observed live order: output arrives after the message and has no effort.
+  await h.on("llm_output",identity,ctx);
+  const late=await h.on("message_sending",{to:OWNER,content:"Answer"},ctx);
+  assert.match(late.content,/-Medium\./u);
+});
+
+test("Codex effort event requires matching run, session, model and consistent submitted effort",async()=>{
+  const h=harness();
+  const sessionKey="agent:main:telegram:direct:"+OWNER;
+  const ctx={channelId:"telegram",sessionKey};
+  const identity={runId:"codex-check",provider:"openai",model:"gpt-6.2-sol"};
+  await h.on("llm_input",identity,ctx);
+  const valid={stream:"codex_app_server.lifecycle",runId:identity.runId,sessionKey,ts:Date.now(),
+    data:{phase:"turn_starting",model:identity.model,effort:"high",collaborationEffort:"high"}};
+  for(const event of [
+    {...valid,runId:"unobserved"},
+    {...valid,sessionKey:SESSION},
+    {...valid,sessionKey:""},
+    {...valid,ts:undefined},
+    {...valid,ts:Date.now()-10000},
+    {...valid,data:{...valid.data,model:"gpt-6.2-astra"}},
+    {...valid,data:{...valid.data,collaborationEffort:"low"}},
+    {...valid,data:{...valid.data,phase:"turn_finished"}},
+    {...valid,data:{...valid.data,effort:null,collaborationEffort:null}},
+    {...valid,data:{...valid.data,effort:"invented",collaborationEffort:"invented"}}
+  ]){
+    await h.agentEvent(event);
+    const r=await h.on("message_sending",{to:OWNER,content:"Answer"},ctx);
+    assert.match(r.content,/-\?\./u);
+  }
+  await h.agentEvent({...valid,ts:Date.now(),data:{...valid.data,effort:"none",collaborationEffort:"none"}});
+  const off=await h.on("message_sending",{to:OWNER,content:"Answer"},ctx);
+  assert.match(off.content,/-Off\./u);
+  await h.on("llm_input",{...identity,runId:"next-codex"},ctx);
+  await h.agentEvent(valid);
+  const next=await h.on("message_sending",{to:OWNER,content:"Answer"},ctx);
+  assert.match(next.content,/-\?\./u);
+});
+
+test("Codex lifecycle effort cannot attach to a local model and absent subscription API is safe",async()=>{
+  for(const noAgentEvents of [false,true]){
+    const h=harness({noAgentEvents});
+    const ctx={channelId:"telegram",sessionKey:SESSION};
+    const identity={runId:"local-run",provider:"local",model:"qwen"};
+    await h.on("llm_input",identity,ctx);
+    await h.agentEvent({stream:"codex_app_server.lifecycle",runId:identity.runId,sessionKey:SESSION,ts:Date.now(),
+      data:{phase:"turn_starting",model:"qwen",effort:"high"}});
+    const r=await h.on("message_sending",{content:"Answer"},ctx);
+    assert.match(r.content,/^M:\*\*local\/qwen\*\*-\?\.\n\nAnswer$/u);
+  }
+});
+
+
+test("observed native Codex sequence accepts missing sessionKey only through the exact known run",async()=>{
+  const h=harness({cache:windowCache()});
+  const sessionKey="agent:main:telegram:direct:"+OWNER;
+  const ctx={channelId:"telegram",sessionKey};
+  const identity={runId:"direct-native-run",provider:"openai",model:"gpt-6.1-sol"};
+  await h.on("llm_input",identity,ctx);
+  const event={stream:"codex_app_server.lifecycle",runId:identity.runId,ts:Date.now(),
+    data:{phase:"turn_starting",model:identity.model,effort:"medium",collaborationEffort:"medium"}};
+  await h.agentEvent(event);
+  const native=await h.on("message_sending",{to:OWNER,content:"Answer"},ctx);
+  assert.match(native.content,/^5h:.*\nW:.*\nQ\[monthly\]:.*\n\nM:gpt\*\*\u200b-6\.1-sol\*\*-Medium\./u);
+  await h.on("llm_output",identity,ctx);
+  // A later lifecycle event cannot replace completed turn effort.
+  await h.agentEvent({...event,ts:Date.now(),data:{...event.data,effort:"high",collaborationEffort:"high"}});
+  const late=await h.on("message_sending",{to:OWNER,content:"Answer"},ctx);
+  assert.match(late.content,/-Medium\./u);
+  // A different session or run must never inherit the recovered effort.
+  await h.on("llm_input",{...identity,runId:"different-session"},{channelId:"telegram",sessionKey:SESSION});
+  const other=await h.on("message_sending",{content:"Answer"},{channelId:"telegram",sessionKey:SESSION});
+  assert.match(other.content,/-\?\./u);
+});
+
+test("session-less Codex event cannot supply effort when its run has no prior canonical session",async()=>{
+  const h=harness();
+  const identity={runId:"no-session",provider:"openai",model:"gpt-6.1-sol"};
+  await h.on("llm_input",identity,{});
+  await h.agentEvent({stream:"codex_app_server.lifecycle",runId:identity.runId,ts:Date.now(),
+    data:{phase:"turn_starting",model:identity.model,effort:"medium",collaborationEffort:"medium"}});
+  const ctx={channelId:"telegram",sessionKey:"agent:main:telegram:direct:"+OWNER,runId:identity.runId};
+  const r=await h.on("message_sending",{to:OWNER,content:"Answer"},ctx);
+  assert.match(r.content,/-\?\./u);
 });

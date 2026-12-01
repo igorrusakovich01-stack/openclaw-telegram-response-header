@@ -8,7 +8,6 @@ import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 import {
   createReplyAudienceTracker,
   stripAnswerHeader,
-  compactModelLine,
 } from "./reply-audience.mjs";
 import {
   DEFAULT_LINES, NO_LINES, createTopicHeaderStore,
@@ -36,6 +35,8 @@ const prefixedRuns = new Map();
 const modelByRun = new Map();
 // Per-session model observations. Never store prompts or response text.
 const modelBySession = new Map();
+const thinkingByRun = new Map();
+const preparedThinking = new Map();
 
 function cleanupMaps(now = Date.now()) {
   for (const [key, ts] of prefixedRuns) {
@@ -51,6 +52,12 @@ function cleanupMaps(now = Date.now()) {
   }
   for (const [key, value] of modelBySession) {
     if (now - value.ts > RUN_RETENTION_MS) modelBySession.delete(key);
+  }
+  for (const [key, value] of thinkingByRun) {
+    if (now - value.ts > RUN_RETENTION_MS) thinkingByRun.delete(key);
+  }
+  for (const [key, value] of preparedThinking) {
+    if (now - value.ts > 5000) preparedThinking.delete(key);
   }
 }
 
@@ -87,56 +94,223 @@ function formatLocalTime(date = new Date(), api) {
   return `${fields.day}.${fields.month} ${fields.hour}:${fields.minute}`;
 }
 
-// Expose a version only when the observed model ID states it explicitly.
-// Avoid inventing versions for aliases or unrecognized providers.
-function observedModelVersion(model) {
-  const found = /(?:^|[/-])(?:gpt-|qwen|gemini-)(\d+(?:\.\d+)+)(?=$|[-/])/iu.exec(String(model));
-  return found?.[1] ?? null;
+function normalizeThinking(value) {
+  if (typeof value !== "string") return "?";
+  const levels = {off:"Off", minimal:"Minimal", low:"Low", medium:"Medium",
+    high:"High", xhigh:"XHigh", max:"Max", ultra:"Ultra", adaptive:"Adaptive"};
+  const key = value.trim().toLowerCase();
+  return Object.hasOwn(levels,key) ? levels[key] : "?";
 }
 
-function modelLineWithVersion(model, timestamp = true, api) {
-  const version = observedModelVersion(model);
-  const suffix = version ? ` · v${version}` : "";
-  return `M:**${model}**${suffix}${timestamp ? ` upd ${formatLocalTime(new Date(), api)}` : ""}`;
+function observationIdentity(event, ctx) {
+  const a = event?.sessionKey, b = ctx?.sessionKey;
+  const x = event?.runId, y = ctx?.runId;
+  if ((a && b && a !== b) || (x && y && x !== y)) return null;
+  return { sessionKey: a ?? b, runId: x ?? y };
 }
 
-function fallbackModelLineWithVersion(text) {
-  const line = compactModelLine(text);
-  const model = /^M:\*\*([^*\n]+)\*\*/u.exec(line)?.[1];
-  return model ? modelLineWithVersion(model, false) : line;
+function observedRef(event) {
+  if (typeof event?.resolvedRef === "string" && event.resolvedRef) return event.resolvedRef;
+  return typeof event?.provider === "string" && event.provider &&
+    typeof event?.model === "string" && event.model
+    ? event.provider + "/" + event.model : null;
 }
 
-function cachedHeaderInZone(data, api) {
+// Record only host-observed model metadata, never a requested configuration
+// alias or the contents of a model request/response.
+function rememberModel(event, ctx, phase) {
+  const ids = observationIdentity(event, ctx);
+  const ref = observedRef(event);
+  if (!ids || !ids.runId || !ref) return;
+  const prior = modelByRun.get(ids.runId);
+  if (prior?.sessionKey && ids.sessionKey && prior.sessionKey !== ids.sessionKey) return;
+  if (phase === "ended" && prior?.callId && event.callId && prior.callId !== event.callId) return;
+  const sessionKey = ids.sessionKey ?? prior?.sessionKey;
+  if (phase === "error") {
+    if (prior?.callId && event.callId && prior.callId !== event.callId) return;
+    if (prior?.ref === ref) {
+      modelByRun.delete(ids.runId);
+      thinkingByRun.delete(ids.runId);
+      if (modelBySession.get(sessionKey)?.runId === ids.runId) modelBySession.delete(sessionKey);
+    }
+    return;
+  }
+  // An asynchronous end observation must not replace a more precise output
+  // reference for the same attempt.
+  if (phase === "ended" && prior?.phase === "output" && prior.ref !== ref) return;
+  const record = { ref, runId: ids.runId, sessionKey, phase,
+    callId: event.callId ?? (phase === "input" || phase === "started" ? undefined : prior?.callId),
+    ts: Date.now() };
+  modelByRun.set(ids.runId, record);
+  if (sessionKey) {
+    const current = modelBySession.get(sessionKey);
+    // A delayed completion from a different run cannot overwrite the most
+    // recently started run in a shared session.
+    if (!current || current.runId === ids.runId || phase === "input" || phase === "started") {
+      modelBySession.set(sessionKey, record);
+    }
+  }
+}
+
+function recentObservation(record, maxAge) {
+  return record && Date.now() - record.ts >= 0 && Date.now() - record.ts <= maxAge;
+}
+
+function rememberThinking(event) {
+  if (!event.runId) return;
+  const ref = observedRef(event);
+  if (!ref) return;
+  const level = normalizeThinking(event.reasoningEffort);
+  const old = thinkingByRun.get(event.runId);
+  // A later hook without effort metadata cannot erase a known effort for
+  // the same observed model/attempt. Starting a new call clears the entry.
+  if (level === "?" && old?.ref === ref && recentObservation(old,RUN_RETENTION_MS)) return;
+  thinkingByRun.set(event.runId,{ref,level,ts:Date.now()});
+}
+
+function thinkingForReply(event, runId, model) {
+  const direct = normalizeThinking(event.usageState?.reasoningEffort);
+  if (direct !== "?") return direct;
+  const saved = runId && thinkingByRun.get(runId);
+  return saved && saved.ref === model && Date.now()-saved.ts >= 0 &&
+    Date.now()-saved.ts <= RUN_RETENTION_MS ? saved.level : "?";
+}
+
+function modelLineWithVersion(model, timestamp = true, api, level = "?") {
+  const name = String(model).replace(/^openai\//u,"");
+  const display = name.startsWith("gpt-") ? "gpt**\u200b" + name.slice(3) + "**" : "**" + name + "**";
+  return "M:" + display + "-" + level + "." +
+    (timestamp && quotaMatchesModel(model) ? " **Upd** " + formatLocalTime(new Date(),api) : "");
+}
+
+// Retain only the generated model line and routing metadata, never reply bodies.
+// An exact session, short lifetime, bounded reuse and run conflict check prevent
+// carrying an effort from a previous or concurrent turn.
+function preparedKey(event,ctx,text) {
+  const ids = observationIdentity(event,ctx);
+  if (!ids) return null;
+  const session = correlatedSession(event,ctx,ids);
+  if (!session) return null;
+  const raw = String(text ?? "");
+  const body = stripAnswerHeader(raw);
+  if (raw === body) return null;
+  const line = raw.trimStart().split(/\r?\n/u).find(l=>l.startsWith("M:"));
+  if (!line) return null;
+  const canonical = line.replace(/\*\*/gu,"").replace(/\u200b/gu,"").replace(/[ \t]+/gu," ").trim();
+  if (!/^M:\S+-(?:Off|Minimal|Low|Medium|High|XHigh|Max|Ultra|Adaptive|\?)\.(?: Upd \d{2}\.\d{2} \d{2}:\d{2})?$/u.test(canonical)) return null;
+  return session + "\u0000" + canonical;
+}
+
+function rememberPrepared(event,ctx,text,runId,model,level) {
+  const key = preparedKey(event,ctx,text);
+  if (!key || !runId || model === "?") return;
+  const old = preparedThinking.get(key);
+  if (old && Date.now()-old.ts <= 5000 && (old.ambiguous || old.runId !== runId)) {
+    preparedThinking.set(key,{ambiguous:true,ts:Date.now()});
+    return;
+  }
+  if (preparedThinking.size >= 2048 && !preparedThinking.has(key)) preparedThinking.delete(preparedThinking.keys().next().value);
+  preparedThinking.set(key,{runId,model,level,ts:Date.now(),deliveries:0});
+}
+
+function consumePrepared(event,ctx) {
+  const key = preparedKey(event,ctx,event?.content);
+  const item = key && preparedThinking.get(key);
+  if (!item) return null;
+  if ((ctx?.runId && ctx.runId !== item.runId) || (event?.runId && event.runId !== item.runId)) return null;
+  if (item.ambiguous || !recentObservation(item,5000) || item.deliveries >= 3) return null;
+  const ids = observationIdentity(event,ctx);
+  if (!ids) return null;
+  const latest = modelBySession.get(correlatedSession(event,ctx,ids));
+  if (!ids.runId && latest && latest.runId !== item.runId) return null;
+  // A native adapter can apply the sending hook more than once. Keep the
+  // trusted prepared line for a bounded number of exact matches, rather
+  // than discarding it on the first pass.
+  item.deliveries++;
+  return item;
+}
+
+const UNKNOWN_QUOTA = "W:**?%** ⬜⬜⬜⬜⬜ ~? ⚪";
+
+function quotaPrefix(label) {
+  if (label === "week") return "W";
+  if (label === "5h") return "5h";
+  // A reserved namespace makes arbitrary future window labels recognizable
+  // on both delivery paths without treating ordinary body text as a header.
+  const safe = String(label ?? "unknown").slice(0, 80).replace(/[^a-zA-Z0-9 ._-]/gu, "_").trim();
+  return "Q[" + (safe || "unknown") + "]";
+}
+
+function validPercent(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100;
+}
+
+function validReset(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 &&
+    Number.isFinite(new Date(value).getTime());
+}
+
+function quotaLine(prefix, aggregate, subscriptions, fresh, api, now) {
+  const members = subscriptions.map(row =>
+    Array.isArray(row?.windows) ? row.windows.filter(w => w?.label === aggregate.label) : []);
+  const complete = members.length > 0 && members.every(group => group.length === 1);
+  const windows = complete ? members.map(group => group[0]) : [];
+  const verified = fresh && complete && aggregate.comparable === true &&
+    validPercent(aggregate.remainingPercent) && windows.every(w => validPercent(w.remainingPercent));
+  const remaining = verified ? aggregate.remainingPercent : null;
+  const reset = verified && validReset(aggregate.earliestResetAt) ?
+    formatLocalTime(new Date(aggregate.earliestResetAt), api) : "?";
+  if (remaining === null) return `${prefix}:**?%** ⬜⬜⬜⬜⬜ ~? ⚪`;
+  const approximate = windows.some(w => w.usedPercent === 0);
+  const shown = (approximate ? "≈" : "") + Math.round(remaining) + "%";
+  const blocks = Math.round(remaining / 20);
+  const color = remaining <= 5 ? "🟥" : remaining <= 30 ? "🟨" : "🟩";
+  const paceInputs = windows.every(w => validReset(w.resetAt) &&
+    Number.isFinite(w.durationMs) && w.durationMs > 0);
+  const planned = paceInputs ? windows.reduce((sum, w) =>
+    sum + Math.max(0, Math.min(100, (w.resetAt - now) / w.durationMs * 100)), 0) / windows.length : null;
+  const pace = remaining <= 5 ? "🔴" : planned === null ? "⚪" : remaining >= planned ? "🟢" : "🟡";
+  return `${prefix}:**${shown}** ${color.repeat(blocks)}${"⬜".repeat(5 - blocks)} ~${reset} ${pace}`;
+}
+
+function cachedHeaderInZone(data, api, now = Date.now()) {
+  const generated = data?.cacheGeneratedAt;
+  const age = now - generated;
+  const fresh = typeof generated === "number" && Number.isFinite(generated) &&
+    age >= -60_000 && age <= CACHE_MAX_AGE_MS;
+  if (data?.schemaVersion === 2) {
+    const rows = Array.isArray(data.subscriptions) ? data.subscriptions : [];
+    const snapshots = Array.isArray(data.quotaWindows) ? data.quotaWindows : [];
+    const complete = fresh && rows.length > 0 && rows.length === data.configuredCount &&
+      rows.length === data.availableCount && Array.isArray(data.errors) && data.errors.length === 0;
+    const lines = [];
+    const seen = new Set();
+    for (const window of snapshots) {
+      if (!window || typeof window.label !== "string") continue;
+      const prefix = quotaPrefix(window.label);
+      if (seen.has(prefix)) continue;
+      seen.add(prefix);
+      const ambiguous = snapshots.filter(w => w && quotaPrefix(w.label) === prefix).length !== 1;
+      lines.push(quotaLine(prefix, window, rows, complete && !ambiguous, api, now));
+    }
+    return lines.join("\n") || UNKNOWN_QUOTA;
+  }
+  // Existing installations can retain a legacy weekly cache until refresh.
+  if (!fresh || data?.complete !== true || typeof data.header !== "string" ||
+      !data.header.trim()) return UNKNOWN_QUOTA;
   const header = data.header.trim();
   const stamp = Number(data.earliestResetAt);
-  const reset = Number.isFinite(stamp) && stamp > 0 && Number.isFinite(new Date(stamp).getTime())
-    ? formatLocalTime(new Date(stamp), api) : "?";
+  const reset = validReset(stamp) ? formatLocalTime(new Date(stamp), api) : "?";
   return header.replace(/~(?:\d{2}\.\d{2} \d{2}:\d{2}|\?)(?=\s|$)/u, "~" + reset);
 }
 
 async function readUsageHeader(api) {
   try {
-    const raw = await readFile(CACHE_FILE, "utf8");
-    const data = JSON.parse(raw);
-
-    const generated = Number(data.cacheGeneratedAt);
-    const age = Date.now() - generated;
-
-    if (
-      data.complete === true &&
-      typeof data.header === "string" &&
-      data.header.trim() &&
-      Number.isFinite(generated) &&
-      age >= -60_000 &&
-      age <= CACHE_MAX_AGE_MS
-    ) {
-      return cachedHeaderInZone(data, api);
-    }
+    return cachedHeaderInZone(JSON.parse(await readFile(CACHE_FILE, "utf8")), api);
   } catch {
     // Fail closed to unknown quota data.
+    return UNKNOWN_QUOTA;
   }
-
-  return "W:**?%** ⬜⬜⬜⬜⬜ ~? ⚪";
 }
 
 const DEFAULT_REPORT_TITLE = "OpenAI Usage Limits";
@@ -161,7 +335,7 @@ function describePace(data) {
   }
 }
 
-async function createLimitsReport(api) {
+async function createLimitsReport(api, warning = "") {
   let data;
   try {
     data = JSON.parse(await readFile(CACHE_FILE, "utf8"));
@@ -175,13 +349,12 @@ async function createLimitsReport(api) {
     ageMs >= -60_000 && ageMs <= CACHE_MAX_AGE_MS;
 
   const report = [
-    data.complete === true && typeof data.header === "string" && fresh ? cachedHeaderInZone(data, api) :
-      "W:**?%** ⬜⬜⬜⬜⬜ ~? ⚪",
-    "M:**—** (no LLM call)",
+    cachedHeaderInZone(data, api),
     "",
     `📊 ${reportTitle(api)}`,
     "",
   ];
+  if (warning) report.push(warning, "");
 
   if (!fresh) {
     report.push("⚠️ Cache is stale. Showing last-known values.");
@@ -299,11 +472,11 @@ async function deliverLimitsImage(api, ctx) {
     file = await makeLimitsImage(api);
   } catch (error) {
     api.logger.warn?.(`limits PNG render failed: ${error?.message ?? error}`);
-    return { text: `⚠️ PNG rendering failed; sending a text report instead.\n\n${await createLimitsReport(api)}` };
+    return { text: await createLimitsReport(api, "⚠️ PNG rendering failed; sending a text report instead.") };
   }
 
   const usageLine = await readUsageHeader(api);
-  const caption = `${usageLine}\nM:**—** (no LLM call)\n\n📊 ${reportTitle(api)} · infographic`;
+  const caption = `${usageLine}\n\n📊 ${reportTitle(api)} · infographic`;
 
   // Same channel adapter path as the built-in device-pair QR command.
   // Explicit local root ensures the generated image is allowed to be read.
@@ -326,7 +499,7 @@ async function deliverLimitsImage(api, ctx) {
     }
   } catch (error) {
     api.logger.warn?.(`limits PNG delivery failed: ${error?.message ?? error}`);
-    return { text: "⚠️ Could not send the image to Telegram.\n\n" + await createLimitsReport(api) };
+    return { text: await createLimitsReport(api, "⚠️ Could not send the image to Telegram.") };
   }
   // SDK fallback when the adapter has no direct media sender.
   return { text: caption, mediaUrl: file };
@@ -388,7 +561,7 @@ async function deliverLimitsWithAnalytics(api, ctx, mode) {
     const chosen = mode === "projects" ? [["groups", "Groups & Projects"]]
       : mode === "topics" ? [["topics", "Topics & Trends"]]
       : [["groups", "Groups & Projects"], ["topics", "Topics & Trends"]];
-    const commandHeader = (await readUsageHeader(api)) + "\nM:**—** (no LLM call)\n\n";
+    const commandHeader = (await readUsageHeader(api)) + "\n\n";
     const failed = [];
     for (const [which, title] of chosen) {
       try {
@@ -431,76 +604,84 @@ function isDirectOwnerCommand(ctx, ownerTelegramId) {
 }
 
 function stripOldHeader(text) {
-  return text.replace(
-    /^\s*W:[^\n]*\nM:[^\n]*(?:\n\s*)?/u,
-    "",
-  );
+  return stripAnswerHeader(text);
 }
 
-function resolveActualModel(event, runId) {
-  const usage = event.usageState;
+function isQuotaReport(text) {
+  const original = String(text ?? "");
+  const body = stripAnswerHeader(original);
+  return original !== body && /^📊(?: |$)/u.test(body) &&
+    /^\s*(?:W|5h|Q\[[a-zA-Z0-9 ._-]+\]):/u.test(original);
+}
 
-  if (typeof usage?.resolvedRef === "string" && usage.resolvedRef) {
-    return usage.resolvedRef;
+function isPrivateReportRoute(event, ctx, ownerId) {
+  const owner = String(ownerId ?? "").trim();
+  if (!/^[0-9]+$/u.test(owner)) return false;
+  if (ctx?.messageThreadId != null || event?.threadId != null) return false;
+  const ids = [];
+  for (const key of [ctx?.sessionKey,event?.sessionKey]) {
+    if (!key) continue;
+    const match = /:telegram:direct:([0-9]+)$/u.exec(String(key));
+    if (!match) return false;
+    ids.push(match[1]);
   }
-
-  if (
-    typeof usage?.provider === "string" &&
-    usage.provider &&
-    typeof usage?.model === "string" &&
-    usage.model
-  ) {
-    return `${usage.provider}/${usage.model}`;
+  for (const target of [ctx?.from, event?.to, ctx?.conversationId]) {
+    if (!target) continue;
+    const match = /^(?:telegram:)?([0-9]+)$/u.exec(String(target));
+    if (!match) return false;
+    ids.push(match[1]);
   }
+  return ids.length > 0 && ids.every(id=>id===owner);
+}
 
-  const remembered = runId
-    ? modelByRun.get(runId)
-    : undefined;
-
-  if (remembered) {
-    return `${remembered.provider}/${remembered.model}`;
-  }
-
-  if (typeof usage?.requested === "string" && usage.requested) {
-    return usage.requested;
-  }
-
+function resolveActualModel(event, runId, ctx) {
+  const ids = observationIdentity(event, ctx);
+  if (!ids) return "?";
+  const direct = observedRef(event.usageState);
+  if (direct) return direct;
+  const record = runId && modelByRun.get(runId);
+  if (recentObservation(record,RUN_RETENTION_MS) &&
+      (!ids.sessionKey || !record.sessionKey || ids.sessionKey === record.sessionKey)) return record.ref;
   return "?";
 }
 
+// Use the exact run when it is carried through the group dispatch path.
+// Only older native adapters lacking runId may use a unique recent
+// observation from the exact session or unambiguous chat/thread route.
+function correlatedSession(event,ctx,ids) {
+  if (ids.sessionKey) return ids.sessionKey;
+  const record = ids.runId && modelByRun.get(ids.runId);
+  if (recentObservation(record,RUN_RETENTION_MS) && record.sessionKey) return record.sessionKey;
+  const scope = topicForReply(event,ctx);
+  const chat = String(ctx?.conversationId ?? event?.to ?? "");
+  const direct = /^(?:telegram:)?(\d+)$/u.exec(chat);
+  const suffix = scope ? ":"+scope : direct ? ":telegram:direct:"+direct[1] : null;
+  if (!suffix) return null;
+  const keys = [...modelBySession.entries()].filter(([key,entry])=>
+    key.endsWith(suffix) && recentObservation(entry,45_000) &&
+    (!ids.runId || entry.runId === ids.runId)).map(([key])=>key);
+  return keys.length === 1 ? keys[0] : null;
+}
 
-// Accept a model label only from runtime observations of this session.
-// The outbound message_sending hook lacks runId on some paths, so a bounded
-// observation from llm_output is the closest available reliable evidence.
-function resolveSessionModel(ctx, event) {
-  const sessionKey = ctx?.sessionKey;
-  const runId = ctx?.runId;
-  let matches = [];
-  if (typeof sessionKey === "string" && sessionKey) {
-    const observed = modelBySession.get(sessionKey);
-    if (observed) matches = [observed];
-  } else {
-    // Telegram's native outbound adapter sometimes omits the session key.
-    // Match its exact chat/thread target; refuse ambiguous agent matches.
-    const chat = String(ctx?.conversationId ?? event?.to ?? "");
-    const thread = event?.threadId;
-    const suffix = /^\d+$/.test(chat)
-      ? `:telegram:direct:${chat}`
-      : /^-\d+$/.test(chat)
-        ? `:telegram:group:${chat}${thread != null ? `:topic:${thread}` : ""}`
-        : null;
-    if (suffix) {
-      matches = [...modelBySession.entries()]
-        .filter(([key]) => key.endsWith(suffix))
-        .map(([, value]) => value);
-    }
+function resolveSessionObservation(ctx, event) {
+  const ids = observationIdentity(event, ctx);
+  if (!ids) return null;
+  const {sessionKey,runId} = ids;
+  if (runId) {
+    const record = modelByRun.get(runId);
+    if (recentObservation(record,RUN_RETENTION_MS) &&
+        (!sessionKey || !record.sessionKey || sessionKey === record.sessionKey)) return record;
+    return null;
   }
-  const recent = matches.filter((entry) =>
-    Date.now() - entry.ts >= 0 &&
-    Date.now() - entry.ts <= 45_000 &&
-    (!runId || !entry.runId || entry.runId === runId)
-  );
-  return recent.length === 1 ? recent[0].ref : "?";
+  const session = correlatedSession(event,ctx,ids);
+  const record = session && modelBySession.get(session);
+  return recentObservation(record,45_000) ? record : null;
+}
+
+function isServiceNotice(text) {
+  const body = stripAnswerHeader(text).trimStart();
+  return /^↪️\s*Model Fallback/u.test(body) ||
+    /^💾 Learned: (?:created|updated|archived) \x60[^\x60\r\n]+\x60[\s\S]*\. Say "undo" to revert this skill change\.$/u.test(body.trim());
 }
 
 // For /header, the Telegram adapter's sender and topic are the scope.
@@ -529,13 +710,21 @@ function isHeaderCommandReply(text) {
      "⚠️ This command is no longer available after the plugin registry changed. Please try again.",
      "⚠️ This command selection is no longer valid. Please try again.",
      LIMITS_HELP, LIMITS_USERS, "Usage analytics is already running. Try again shortly.",
+      "⚠️ Usage cache is unavailable. Check the cache refresh service.",
      "Private report destination is unavailable.", "Analytics media delivery is unavailable.",
      "Session analytics is unavailable. Try /limits projects or /limits topics later.",
      "⛔ /limits is available only to the authorized owner in a private chat. Configure ownerTelegramId."].includes(body) ||
     /^Analytics delivery failed: (?:Groups & Projects|Topics & Trends)(?:, Topics & Trends)?\. Try again later\.$/u.test(body);
 }
 
-async function renderTopicReplyHeader({ api, event, ctx, store, modelLine }) {
+// The quota block describes the OpenAI subscriptions, not unrelated
+// providers. A known non-OpenAI route never displays those quotas.
+// Unknown group routes preserve the explicit per-topic preference.
+function quotaMatchesModel(model) {
+  return model === "?" || /^(?:openai|openai-codex|codex)\//u.test(model);
+}
+
+async function renderTopicReplyHeader({ api, event, ctx, store, modelLine, model }) {
   const scope = topicForReply(event, ctx);
   let settings;
   if (scope) {
@@ -548,13 +737,15 @@ async function renderTopicReplyHeader({ api, event, ctx, store, modelLine }) {
   } else {
     // Unknown topic routes must not inherit another topic's preferences.
     const session = String(ctx?.sessionKey ?? event?.sessionKey ?? "");
-    settings = /:telegram:direct:[0-9]+$/u.test(session) ? DEFAULT_LINES : NO_LINES;
+    const privateOwner = isPrivateReportRoute(event,ctx,api.pluginConfig?.ownerTelegramId);
+    settings = privateOwner ? {w:true,m:true} :
+      /:telegram:direct:[0-9]+$/u.test(session) ? DEFAULT_LINES : NO_LINES;
   }
   const lines = [];
   // W is a shared, opt-in topic display, not a per-sender entitlement.
-  if (scope && settings.w) lines.push(await readUsageHeader(api));
-  if (settings.m) lines.push(modelLine());
-  return lines.join("\n");
+  if (settings.w && quotaMatchesModel(model)) lines.push(await readUsageHeader(api));
+  if (settings.m) { const model = modelLine(); if (model) lines.push(model); }
+  return lines.join("\n\n");
 }
 
 export default definePluginEntry({
@@ -567,6 +758,41 @@ export default definePluginEntry({
     // message in a shared Telegram group or topic.
     const replyAudience = createReplyAudienceTracker();
     const topicHeaderStore = createTopicHeaderStore(HEADER_TOPICS_FILE);
+    // Codex can send a visible block before the turn accounting snapshot
+    // exists. Its host lifecycle event carries the actual turn/start effort.
+    // Accept only a matching observed model and exact run with a known
+    // canonical session. The host can omit sessionKey on this lifecycle
+    // event; recover it from the exact run's prior LLM observation, never
+    // from a previous turn, the latest session, or configured defaults.
+    api.agent?.events?.registerAgentEventSubscription?.({
+      id: "codex-turn-effort",
+      description: "Observe the reasoning effort submitted at Codex turn start",
+      streams: ["codex_app_server.lifecycle"],
+      handle(event) {
+        if (event?.stream !== "codex_app_server.lifecycle" ||
+            event.data?.phase !== "turn_starting") return;
+        const record = modelByRun.get(event.runId);
+        const model = event.data.model;
+        const a = event.data.effort;
+        const b = event.data.collaborationEffort;
+        const raw = b ?? a;
+        const level = raw === "none" ? "Off" : normalizeThinking(raw);
+        const accepted = Boolean(
+          recentObservation(record,RUN_RETENTION_MS) &&
+          typeof record.sessionKey === "string" && record.sessionKey &&
+          (event.sessionKey == null || event.sessionKey === record.sessionKey) &&
+          (record.phase === "input" || record.phase === "started") &&
+          /^(?:openai|openai-codex|codex)\//u.test(record.ref) &&
+          typeof model === "string" && record.ref.slice(record.ref.indexOf("/") + 1) === model &&
+          (a == null || b == null || a === b) &&
+          level !== "?" &&
+          Number.isFinite(event.ts) && event.ts >= record.ts
+        );
+        if (!accepted) return;
+        rememberThinking({runId:event.runId,resolvedRef:record.ref,reasoningEffort:level});
+        cleanupMaps();
+      },
+    });
     api.on("message_received", (event, ctx) => replyAudience.remember(event, ctx));
     api.on("before_dispatch", (event, ctx) => replyAudience.remember(event, ctx));
 
@@ -624,39 +850,15 @@ export default definePluginEntry({
     // subsequent fallback attempt overwrites the same session's observation.
     // Only metadata is retained, never the prompt or conversation history.
     api.on("llm_input", (event, ctx) => {
-      const key = ctx?.sessionKey;
-      if (
-        typeof key === "string" && key &&
-        typeof event.provider === "string" && event.provider &&
-        typeof event.model === "string" && event.model
-      ) {
-        modelBySession.set(key, {
-          ref: `${event.provider}/${event.model}`,
-          runId: event.runId,
-          ts: Date.now(),
-        });
-      }
+      if (event.runId) thinkingByRun.delete(event.runId);
+      rememberModel(event,ctx,"input");
       cleanupMaps();
     });
 
-    // Once the model call completes, its resolved runtime reference takes
-    // precedence over the model selected at the start of the attempt.
-    // Optional factual model observation from the Codex/embedded harness.
-    // OpenClaw requires explicit hooks.allowConversationAccess=true for this
-    // hook; the plugin discards all prompt, history and assistant text fields.
     api.on("llm_output", (event, ctx) => {
-      const key = ctx?.sessionKey;
-      const ref = typeof event.resolvedRef === "string" && event.resolvedRef
-        ? event.resolvedRef
-        : event.provider && event.model
-          ? `${event.provider}/${event.model}`
-          : undefined;
-      if (typeof key === "string" && key && ref) {
-        modelBySession.set(key, {
-          ref,
-          runId: event.runId,
-          ts: Date.now(),
-        });
+      if (observationIdentity(event,ctx)) {
+        rememberModel(event,ctx,"output");
+        rememberThinking(event);
       }
       cleanupMaps();
     });
@@ -676,17 +878,23 @@ export default definePluginEntry({
       const authenticatedOwnerCommand = Boolean(ctx) &&
         isDirectOwnerCommand(ctx, String(api.pluginConfig?.ownerTelegramId ?? "").trim());
       // A report-shaped body alone is not proof of authorization.
-      if ((owner || authenticatedOwnerCommand) &&
-        /^\s*W:[^\n]*\nM:[^\n]*\n\n📊/u.test(content)) return;
+      if ((isPrivateReportRoute(event, ctx, api.pluginConfig?.ownerTelegramId) &&
+          (authenticatedOwnerCommand || owner || (!ctx?.senderId && !event?.senderId))) &&
+        isQuotaReport(content)) return;
       // Provider status/fallback notices are not model-generated answers.
-      if (/^\s*↪️\s*Model Fallback/u.test(content)) return;
+      if (isServiceNotice(content)) {
+        const body = stripAnswerHeader(content).trimStart();
+        return body === content ? undefined : { content: body };
+      }
+      const prepared = consumePrepared(event,ctx);
+      const observation = resolveSessionObservation(ctx,event);
+      const observed = prepared?.model ?? observation?.ref ?? "?";
+      const runId = prepared?.runId ?? observation?.runId ?? ctx?.runId ?? event?.runId;
+      const knownLevel = thinkingForReply(event,runId,observed);
+      const level = knownLevel !== "?" ? knownLevel : prepared?.level ?? "?";
       const header = await renderTopicReplyHeader({
-        api, event, ctx, store: topicHeaderStore,
-        modelLine: () => {
-          const observed = resolveSessionModel(ctx, event);
-          return observed !== "?" ? modelLineWithVersion(observed, true, api)
-            : fallbackModelLineWithVersion(content);
-        },
+        api, event, ctx, store: topicHeaderStore, model:observed,
+        modelLine: () => observed !== "?" ? modelLineWithVersion(observed,true,api,level) : "",
       });
       const body = stripAnswerHeader(content).trimStart();
       const finalText = header ? header + "\n\n" + body : body;
@@ -696,31 +904,16 @@ export default definePluginEntry({
     // The first streamed Telegram block may be delivered before the
     // model_call_ended hook fires. Capture the active model early; the latest
     // model_call_started event wins if the runtime falls back.
-    api.on("model_call_started", (event) => {
-      if (event.runId && event.provider && event.model) {
-        modelByRun.set(event.runId, {
-          provider: event.provider,
-          model: event.model,
-          ts: Date.now(),
-        });
-      }
+    api.on("model_call_started", (event, ctx) => {
+      if (event.runId) thinkingByRun.delete(event.runId);
+      rememberModel(event,ctx,"started");
       cleanupMaps();
     });
 
-    api.on("model_call_ended", (event) => {
-      if (
-        event.outcome === "completed" &&
-        event.runId &&
-        event.provider &&
-        event.model
-      ) {
-        modelByRun.set(event.runId, {
-          provider: event.provider,
-          model: event.model,
-          ts: Date.now(),
-        });
+    api.on("model_call_ended", (event, ctx) => {
+      if (event.outcome === "completed" || event.outcome === "error") {
+        rememberModel(event,ctx,event.outcome === "completed" ? "ended" : "error");
       }
-
       cleanupMaps();
     });
 
@@ -744,7 +937,7 @@ export default definePluginEntry({
         return;
       }
 
-      if (isHeaderCommandReply(event.payload.text)) {
+      if (isHeaderCommandReply(event.payload.text) || isServiceNotice(event.payload.text)) {
         const body = stripAnswerHeader(event.payload.text).trimStart();
         return body === event.payload.text ? undefined : { payload: { ...event.payload, text: body } };
       }
@@ -765,8 +958,9 @@ export default definePluginEntry({
         isDirectOwnerCommand(ctx, String(api.pluginConfig?.ownerTelegramId ?? "").trim());
       // Only an authenticated owner command may retain its own W/M header.
       // A report-shaped body without owner evidence must be sanitized.
-      if ((owner || authenticatedOwnerCommand) &&
-        /^W:[^\n]*\nM:[^\n]*\n\n📊 /u.test(event.payload.text)) {
+      if ((isPrivateReportRoute(event, ctx, api.pluginConfig?.ownerTelegramId) &&
+          (authenticatedOwnerCommand || owner || (!ctx?.senderId && !event?.senderId))) &&
+        isQuotaReport(event.payload.text)) {
         return;
       }
 
@@ -779,17 +973,24 @@ export default definePluginEntry({
         return;
       }
 
+      const model = resolveActualModel(event, runId, ctx);
+      const level = thinkingForReply(event,runId,model);
+      if (observedRef(event.usageState) && model !== "?") {
+        rememberModel({resolvedRef:model,runId,sessionKey:event.sessionKey},ctx,"reply");
+        if (normalizeThinking(event.usageState?.reasoningEffort) !== "?") {
+          rememberThinking({resolvedRef:model,runId,reasoningEffort:event.usageState.reasoningEffort});
+        }
+      }
       const header = await renderTopicReplyHeader({
-        api, event, ctx, store: topicHeaderStore,
-        modelLine: () => {
-          const model = resolveActualModel(event, runId);
-          return model !== "?" ? modelLineWithVersion(model, true, api)
-            : fallbackModelLineWithVersion(event.payload.text);
-        },
+        api, event, ctx, store: topicHeaderStore, model,
+        modelLine: () => model !== "?" ? modelLineWithVersion(model,true,api,level) : "",
       });
 
       const body = stripAnswerHeader(event.payload.text).trimStart();
       const finalText = header ? header + "\n\n" + body : body;
+      if (header.split("\n").some(line=>line.startsWith("M:"))) {
+        rememberPrepared(event,ctx,finalText,runId,model,level);
+      }
       if (finalText === event.payload.text) return;
 
       // Dedupe only when correlation is known. Do not memoize a

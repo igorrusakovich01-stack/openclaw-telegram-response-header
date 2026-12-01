@@ -100,3 +100,10 @@ test("W/M and model-only headers are both removed without altering body", () => 
   assert.equal(stripAnswerHeader("Text"), "Text");
   assert.equal(compactModelLine("M:**openai/gpt-6.1-sol** upd 17.11 15:58"), "M:**openai/gpt-6.1-sol**");
 });
+
+ test("multi-window header stripping preserves ordinary body and model", () => {
+  const header = "5h:**90%**\nW:**80%**\nQ[monthly]:**70%**\nM:**openai/example**\n\n";
+  assert.equal(stripAnswerHeader(header + "Text"), "Text");
+  assert.equal(compactModelLine(header + "Text"), "M:**openai/example**");
+  assert.equal(stripAnswerHeader("5h: estimated duration"), "5h: estimated duration");
+});

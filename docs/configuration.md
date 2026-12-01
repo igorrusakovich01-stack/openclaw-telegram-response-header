@@ -12,7 +12,7 @@ openclaw config set plugins.entries.telegram-response-header.config.ownerTelegra
 
 Replace the example ID. Use your bot's /whoami command or Telegram's own account tools to find your ID.
 
-The owner ID protects private `/limits`. Any identifiable Telegram forum-topic participant can modify that topic's W/M settings using `/header`. W is shared on ordinary replies when enabled, including previously saved W-on settings. By default W is off, M is on. Unidentified or contradictory topic routing suppresses both lines. `/header` command responses carry no model header.
+The owner ID protects private `/limits`. Any identifiable Telegram forum-topic participant can modify that topic's W/M settings using `/header`. All quota windows (5h, W for weekly, and Q[label] for other windows) are shared on ordinary replies when W is enabled, including previously saved W-on settings. By default W is off, M is on in forum topics. The verified owner's direct chat enables both blocks by default; other private chats do not inherit owner quotas. Known non-OpenAI model replies omit the quota block even with W enabled. The stored topic preference is retained for later OpenAI replies. Unidentified or contradictory topic routing suppresses both lines. `/header` command responses and private `/limits` reports carry no model header. The W setting toggles all quota lines.
 The owner ID is never stored in the repository.
 
 ## Optional
@@ -22,7 +22,7 @@ openclaw config set plugins.entries.telegram-response-header.config.reportTitle 
 openclaw config set plugins.entries.telegram-response-header.config.timeZone '"America/New_York"' --strict-json
 ```
 
-The plugin uses a valid explicit `timeZone`, then the legacy `OPENCLAW_USAGE_TIMEZONE` environment variable, then the OS zone, then UTC. All three reports and displayed W/M timestamps use the same resolved zone; cached reset times are reformatted from epoch milliseconds. The installer detects the OS zone for its collector; `--timezone` overrides that choice. Use the same zone for any separate collector consumers.
+The plugin uses a valid explicit `timeZone`, then the legacy `OPENCLAW_USAGE_TIMEZONE` environment variable, then the OS zone, then UTC. All three reports and displayed quota/model timestamps use the same resolved zone; cached reset times are reformatted from epoch milliseconds. The installer detects the OS zone for its collector; `--timezone` overrides that choice. Use the same zone for any separate collector consumers.
 
 ## Actual model in native Telegram delivery
 
@@ -62,3 +62,5 @@ Preferences are private local state in
 `~/.openclaw/telegram-response-header-topics.json`, atomically written
 with file mode 0600. Do not commit that file or its group identifiers to Git.
 The owner-only `/limits` report remains a separate private-chat command.
+
+The M line uses the observed runtime model and reasoning effort (for example `M:gpt**-6.2-sol**-Medium. **Upd** 30.11 13:50`). An unreported effort is `?`. No separate reasoning toggle is required. The model identifier is retained internally; only the OpenAI display prefix is removed. Quota and M blocks are separated by a blank line. The `Upd` observation timestamp is omitted for known non-OpenAI providers.

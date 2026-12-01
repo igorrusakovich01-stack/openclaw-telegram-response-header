@@ -1,6 +1,6 @@
 # OpenClaw Telegram Response Header
 
-Control Telegram reply headers by topic: show the observed model and optional OpenAI quota, with a private `/limits` report. The default is **M on, W off**.
+Control Telegram reply headers by topic: show the observed model and optional OpenAI quota, with a private `/limits` report. The topic default is **M on, W off**; the configured owner's direct chat shows both.
 
 [![CI](https://github.com/igorrusakovich01-stack/openclaw-telegram-response-header/actions/workflows/ci.yml/badge.svg)](https://github.com/igorrusakovich01-stack/openclaw-telegram-response-header/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-blue)
@@ -22,10 +22,10 @@ Control Telegram reply headers by topic: show the observed model and optional Op
 
 ## Features
 
-- **W:** optional cached OpenAI weekly quota remaining, visible to every participant on ordinary replies when enabled in that topic (off by default).
-- **M:** observed model identifier, explicit version when present in the identifier (e.g. `gpt-6.2-sol` -> `v6.2`), and update time. It is on by default per identifiable topic; unknown versions are not invented.
+- **W setting:** optional cached OpenAI quota windows (5h, W for weekly, Q[label] for other windows), visible to every participant on ordinary replies when enabled in that topic (off by default). Known non-OpenAI model replies omit OpenAI quota regardless of the W setting.
+- **M:** observed model and reasoning effort, with `?` for an unreported effort. OpenAI model identifiers omit the provider prefix for display only; `Upd` is the observation timestamp and is omitted for known non-OpenAI providers. No M line is added to model-free commands.
 - **`/limits`:** owner-only private Telegram command for three PNG reports: subscription quota, groups/projects, and topics/trends. Quota has a text fallback. It does not invoke an LLM.
-- **Multiple OpenAI OAuth profiles and quota windows:** preserves all windows returned by the provider (including five-hour and weekly windows), shows each account separately, and combines matching windows only when the data is comparable. W remains the weekly-only public indicator.
+- **Multiple OpenAI OAuth profiles and quota windows:** preserves all windows returned by the provider (including five-hour and weekly windows), shows each account separately, and combines matching windows only when the data is comparable. The W setting controls the entire quota block; the W label itself still means weekly.
 - **Background updates:** Linux systemd user timer refreshes the local cache approximately every five minutes; cache is valid for up to ten minutes.
 - **No alerts or unsolicited notifications.** The plugin adds information to existing bot responses.
 
@@ -34,16 +34,16 @@ Control Telegram reply headers by topic: show the observed model and optional Op
 Default for a recognized Telegram topic (W off, M on):
 
 ```text
-M:**openai/gpt-6.2-sol** · v6.2 upd 20.11 12:27
+M:gpt**​-6.2-sol**-?. **Upd** 20.11 12:27
 
 Your bot's normal response...
 ```
 
 The model name, version, and timestamp above are synthetic examples.
-In a topic with W enabled, every participant can see the aggregate quota on ordinary replies. **Any participant can enable W**, including in existing topics with saved W-on settings. Do not install this version in groups where aggregate quota must remain private. When both lines are off, no header is added. `/header` command responses carry no model header.
+In a topic with W enabled, every participant can see the aggregate quota on ordinary OpenAI replies; known unrelated providers omit it. **Any participant can enable W**, including in existing topics with saved W-on settings. Do not install this version in groups where aggregate quota must remain private. When both lines are off, no header is added. `/header` command responses and private `/limits` reports carry no model header. Unobserved model names are not invented.
 If topic routing is ambiguous, both lines are suppressed rather than
 incorrectly applying another topic's settings. Explicitly identified
-direct-message sessions use the default (M only).
+direct-message sessions use M only, except the verified owner's private chat, which shows both the OpenAI quota block and M on ordinary OpenAI replies.
 
 ### Per-topic slash commands
 
@@ -53,7 +53,7 @@ Anyone who can send a message in the Telegram forum topic can change its W/M set
 | Command | Effect in the current topic |
 | --- | --- |
 | `/header` or `/header status` | Show W/M settings |
-| `/header w on`, `/header w off` | Toggle the quota line |
+| `/header w on`, `/header w off` | Toggle all quota lines |
 | `/header m on`, `/header m off` | Toggle the model line |
 | `/header on`, `/header off` | Enable or disable both lines |
 | `/header reset` | Restore the default: W off, M on |
@@ -109,7 +109,7 @@ For reliable observed model labels on native Telegram delivery routes, you may g
 openclaw config set plugins.entries.telegram-response-header.hooks.allowConversationAccess true --strict-json
 ```
 
-**Security note:** enabling `allowConversationAccess` grants the plugin the ability to receive conversation-bearing lifecycle events. This implementation uses only session and model metadata, but you should review the source before granting that permission. Without it, the fallback path may display `M:?`.
+**Security note:** enabling `allowConversationAccess` grants the plugin the ability to receive conversation-bearing lifecycle events. This implementation uses only session and model metadata, but you should review the source before granting that permission. Without it, the model line may be omitted if no model is observed.
 
 Optional settings (replace the example zone as needed; omit it to use the OS zone):
 
@@ -138,7 +138,7 @@ See [Configuration](docs/configuration.md) and [Security and privacy](SECURITY.m
 2. It requests each profile's `codex.accountUsage` data through the local Gateway and retains every reported quota window, preserving legacy weekly fields for W.
 3. `tools/codex-usage-cache-update` atomically writes the usage JSON cache with restricted filesystem permissions.
 4. A systemd user timer refreshes the cache every five minutes.
-5. The plugin applies independently configurable W/M lines for the verified Telegram topic. W follows the shared topic setting, independently of sender identity; M follows the topic setting and model metadata.
+5. The plugin applies independently configurable W/M lines for the verified Telegram topic. All quota lines follow the shared W topic setting, independently of sender identity, and are omitted for known unrelated providers. The verified owner's direct chat enables both blocks. M follows the topic setting and observed model metadata.
 6. The owner-only `/limits` command renders quota and aggregate session analytics locally using Python/Pillow. A quota rendering failure falls back to text; an analytics failure is reported without claiming success.
 
 No external metrics server, third-party telemetry, or LLM call is required for generating the usage header and `/limits` image.
