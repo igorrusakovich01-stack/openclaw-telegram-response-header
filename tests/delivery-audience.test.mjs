@@ -662,9 +662,12 @@ test("embedded local model call metadata survives group dispatch without llm hoo
   await h.on("model_call_started",modelCall,{});
   await h.on("model_call_ended",{...modelCall,outcome:"completed"},{});
   const first = await h.on("reply_payload_sending",{channel:"telegram",kind:"final",runId:"local-run",sessionKey:SESSION,payload:{text:"Answer"}},{channelId:"telegram"});
-  assert.match(first.payload.text,/^M:\*\*local-provider\/local-27b\*\*-\?\./u);
+  assert.match(first.payload.text,/^M:\*\*local-provider\/local-27b\*\*-\?\.\n\nAnswer$/u);
+  const handedOff = await h.on("message_sending",{to:"-100123",threadId:17,content:first.payload.text.replace(/\*\*/gu,"")},{channelId:"telegram",conversationId:"-100123"});
+  assert.equal(handedOff.content,first.payload.text);
   const native = await h.on("message_sending",{to:"-100123",threadId:17,content:"Answer"},ctx);
-  assert.match(native.content,/M:\*\*local-provider\/local-27b\*\*-\?\./u);
+  assert.match(native.content,/^M:\*\*local-provider\/local-27b\*\*-\?\.\n\nAnswer$/u);
+  assert.doesNotMatch(native.content,/Upd/u);
   const nativeNoRun = await h.on("message_sending",{to:"-100123",threadId:17,content:"Answer"},{channelId:"telegram",conversationId:"-100123"});
   assert.match(nativeNoRun.content,/M:\*\*local-provider\/local-27b\*\*-\?\./u);
   const other = await h.on("message_sending",{content:"Answer",to:"-100123",threadId:18},{channelId:"telegram",runId:"local-run",sessionKey:SESSION.replace(/17$/u,"18")});
