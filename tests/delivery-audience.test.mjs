@@ -816,7 +816,8 @@ test("Codex effort event requires matching run, session, model and consistent su
   for(const event of [
     {...valid,runId:"unobserved"},
     {...valid,sessionKey:SESSION},
-    {...valid,sessionKey:undefined},
+    {...valid,sessionKey:""},
+    {...valid,ts:undefined},
     {...valid,ts:Date.now()-10000},
     {...valid,data:{...valid.data,model:"gpt-6.2-astra"}},
     {...valid,data:{...valid.data,collaborationEffort:"low"}},
@@ -848,4 +849,38 @@ test("Codex lifecycle effort cannot attach to a local model and absent subscript
     const r=await h.on("message_sending",{content:"Answer"},ctx);
     assert.match(r.content,/^M:\*\*local\/qwen\*\*-\?\.\n\nAnswer$/u);
   }
+});
+
+
+test("observed native Codex sequence accepts missing sessionKey only through the exact known run",async()=>{
+  const h=harness({cache:windowCache()});
+  const sessionKey="agent:main:telegram:direct:"+OWNER;
+  const ctx={channelId:"telegram",sessionKey};
+  const identity={runId:"direct-native-run",provider:"openai",model:"gpt-6.1-sol"};
+  await h.on("llm_input",identity,ctx);
+  const event={stream:"codex_app_server.lifecycle",runId:identity.runId,ts:Date.now(),
+    data:{phase:"turn_starting",model:identity.model,effort:"medium",collaborationEffort:"medium"}};
+  await h.agentEvent(event);
+  const native=await h.on("message_sending",{to:OWNER,content:"Answer"},ctx);
+  assert.match(native.content,/^5h:.*\nW:.*\nQ\[monthly\]:.*\n\nM:gpt\*\*\u200b-6\.1-sol\*\*-Medium\./u);
+  await h.on("llm_output",identity,ctx);
+  // A later lifecycle event cannot replace completed turn effort.
+  await h.agentEvent({...event,ts:Date.now(),data:{...event.data,effort:"high",collaborationEffort:"high"}});
+  const late=await h.on("message_sending",{to:OWNER,content:"Answer"},ctx);
+  assert.match(late.content,/-Medium\./u);
+  // A different session or run must never inherit the recovered effort.
+  await h.on("llm_input",{...identity,runId:"different-session"},{channelId:"telegram",sessionKey:SESSION});
+  const other=await h.on("message_sending",{content:"Answer"},{channelId:"telegram",sessionKey:SESSION});
+  assert.match(other.content,/-\?\./u);
+});
+
+test("session-less Codex event cannot supply effort when its run has no prior canonical session",async()=>{
+  const h=harness();
+  const identity={runId:"no-session",provider:"openai",model:"gpt-6.1-sol"};
+  await h.on("llm_input",identity,{});
+  await h.agentEvent({stream:"codex_app_server.lifecycle",runId:identity.runId,ts:Date.now(),
+    data:{phase:"turn_starting",model:identity.model,effort:"medium",collaborationEffort:"medium"}});
+  const ctx={channelId:"telegram",sessionKey:"agent:main:telegram:direct:"+OWNER,runId:identity.runId};
+  const r=await h.on("message_sending",{to:OWNER,content:"Answer"},ctx);
+  assert.match(r.content,/-\?\./u);
 });
