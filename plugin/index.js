@@ -788,6 +788,42 @@ export default definePluginEntry({
         api.logger?.info?.("HEADER_METADATA_TRACE " + JSON.stringify(row));
       } catch {}
     }
+    // Codex can send a visible block before the turn accounting snapshot
+    // exists. Its host lifecycle event carries the actual turn/start effort.
+    // Accept only a matching observed model, run and canonical session;
+    // never infer effort from a previous turn or configured defaults.
+    api.agent?.events?.registerAgentEventSubscription?.({
+      id: "codex-turn-effort",
+      description: "Observe the reasoning effort submitted at Codex turn start",
+      streams: ["codex_app_server.lifecycle"],
+      handle(event) {
+        if (event?.stream !== "codex_app_server.lifecycle" ||
+            event.data?.phase !== "turn_starting") return;
+        const record = modelByRun.get(event.runId);
+        const model = event.data.model;
+        const a = event.data.effort;
+        const b = event.data.collaborationEffort;
+        const raw = b ?? a;
+        const level = raw === "none" ? "Off" : normalizeThinking(raw);
+        const accepted = Boolean(
+          recentObservation(record,RUN_RETENTION_MS) &&
+          typeof event.sessionKey === "string" && event.sessionKey &&
+          record.sessionKey === event.sessionKey &&
+          /^(?:openai|openai-codex|codex)\//u.test(record.ref) &&
+          typeof model === "string" && record.ref.slice(record.ref.indexOf("/") + 1) === model &&
+          (a == null || b == null || a === b) &&
+          level !== "?" &&
+          (!Number.isFinite(event.ts) || event.ts >= record.ts)
+        );
+        trace("codex_turn_starting",{
+          runId:event.runId,sessionKey:event.sessionKey,
+          resolvedRef:record?.ref,reasoningEffort:raw === "none" ? "off" : raw
+        },{}, {accepted,level});
+        if (!accepted) return;
+        rememberThinking({runId:event.runId,resolvedRef:record.ref,reasoningEffort:level});
+        cleanupMaps();
+      },
+    });
     api.on("message_received", (event, ctx) => replyAudience.remember(event, ctx));
     api.on("before_dispatch", (event, ctx) => replyAudience.remember(event, ctx));
 
