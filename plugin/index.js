@@ -790,8 +790,10 @@ export default definePluginEntry({
     }
     // Codex can send a visible block before the turn accounting snapshot
     // exists. Its host lifecycle event carries the actual turn/start effort.
-    // Accept only a matching observed model, run and canonical session;
-    // never infer effort from a previous turn or configured defaults.
+    // Accept only a matching observed model and exact run with a known
+    // canonical session. The host can omit sessionKey on this lifecycle
+    // event; recover it from the exact run's prior LLM observation, never
+    // from a previous turn, the latest session, or configured defaults.
     api.agent?.events?.registerAgentEventSubscription?.({
       id: "codex-turn-effort",
       description: "Observe the reasoning effort submitted at Codex turn start",
@@ -807,18 +809,21 @@ export default definePluginEntry({
         const level = raw === "none" ? "Off" : normalizeThinking(raw);
         const accepted = Boolean(
           recentObservation(record,RUN_RETENTION_MS) &&
-          typeof event.sessionKey === "string" && event.sessionKey &&
-          record.sessionKey === event.sessionKey &&
+          typeof record.sessionKey === "string" && record.sessionKey &&
+          (event.sessionKey == null || event.sessionKey === record.sessionKey) &&
+          (record.phase === "input" || record.phase === "started") &&
           /^(?:openai|openai-codex|codex)\//u.test(record.ref) &&
           typeof model === "string" && record.ref.slice(record.ref.indexOf("/") + 1) === model &&
           (a == null || b == null || a === b) &&
           level !== "?" &&
-          (!Number.isFinite(event.ts) || event.ts >= record.ts)
+          Number.isFinite(event.ts) && event.ts >= record.ts
         );
         trace("codex_turn_starting",{
           runId:event.runId,sessionKey:event.sessionKey,
           resolvedRef:record?.ref,reasoningEffort:raw === "none" ? "off" : raw
-        },{}, {accepted,level});
+        },{}, {accepted,level,
+          sessionRecovered: accepted && event.sessionKey == null,
+          observationPhase:record?.phase});
         if (!accepted) return;
         rememberThinking({runId:event.runId,resolvedRef:record.ref,reasoningEffort:level});
         cleanupMaps();
