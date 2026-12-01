@@ -146,7 +146,7 @@ function rememberModel(event, ctx, phase) {
     const current = modelBySession.get(sessionKey);
     // A delayed completion from a different run cannot overwrite the most
     // recently started run in a shared session.
-    if (!current || current.runId === ids.runId || phase === "input" || phase === "started" || phase === "reply") {
+    if (!current || current.runId === ids.runId || phase === "input" || phase === "started") {
       modelBySession.set(sessionKey, record);
     }
   }
@@ -179,13 +179,13 @@ function modelLineWithVersion(model, timestamp = true, api, level = "?") {
 }
 
 // Retain only the generated model line and routing metadata, never reply bodies.
-// An exact session, short lifetime, single use and run conflict check prevent
+// An exact session, short lifetime, bounded reuse and run conflict check prevent
 // carrying an effort from a previous or concurrent turn.
 function preparedKey(event,ctx,text) {
-  const a = ctx?.sessionKey, b = event?.sessionKey;
-  if (a && b && a !== b) return null;
-  const session = a ?? b;
-  if (typeof session !== "string" || !session) return null;
+  const ids = observationIdentity(event,ctx);
+  if (!ids) return null;
+  const session = correlatedSession(event,ctx,ids);
+  if (!session) return null;
   const raw = String(text ?? "");
   const body = stripAnswerHeader(raw);
   if (raw === body) return null;
@@ -216,7 +216,7 @@ function consumePrepared(event,ctx) {
   if (item.ambiguous || !recentObservation(item,5000) || item.deliveries >= 3) return null;
   const ids = observationIdentity(event,ctx);
   if (!ids) return null;
-  const latest = modelBySession.get(ids.sessionKey);
+  const latest = modelBySession.get(correlatedSession(event,ctx,ids));
   if (!ids.runId && latest && latest.runId !== item.runId) return null;
   // A native adapter can apply the sending hook more than once. Keep the
   // trusted prepared line for a bounded number of exact matches, rather
@@ -643,6 +643,21 @@ function resolveActualModel(event, runId, ctx) {
 // Use the exact run when it is carried through the group dispatch path.
 // Only older native adapters lacking runId may use a unique recent
 // observation from the exact session or unambiguous chat/thread route.
+function correlatedSession(event,ctx,ids) {
+  if (ids.sessionKey) return ids.sessionKey;
+  const record = ids.runId && modelByRun.get(ids.runId);
+  if (recentObservation(record,RUN_RETENTION_MS) && record.sessionKey) return record.sessionKey;
+  const scope = topicForReply(event,ctx);
+  const chat = String(ctx?.conversationId ?? event?.to ?? "");
+  const direct = /^(?:telegram:)?(\d+)$/u.exec(chat);
+  const suffix = scope ? ":"+scope : direct ? ":telegram:direct:"+direct[1] : null;
+  if (!suffix) return null;
+  const keys = [...modelBySession.entries()].filter(([key,entry])=>
+    key.endsWith(suffix) && recentObservation(entry,45_000) &&
+    (!ids.runId || entry.runId === ids.runId)).map(([key])=>key);
+  return keys.length === 1 ? keys[0] : null;
+}
+
 function resolveSessionModel(ctx, event) {
   const ids = observationIdentity(event, ctx);
   if (!ids) return "?";
@@ -653,23 +668,9 @@ function resolveSessionModel(ctx, event) {
         (!sessionKey || !record.sessionKey || sessionKey === record.sessionKey)) return record.ref;
     return "?";
   }
-  let matches = [];
-  if (typeof sessionKey === "string" && sessionKey) {
-    const observed = modelBySession.get(sessionKey);
-    if (observed) matches = [observed];
-  } else {
-    const scope = topicForReply(event,ctx);
-    const chat = String(ctx?.conversationId ?? event?.to ?? "");
-    const direct = /^(?:telegram:)?(\d+)$/u.exec(chat);
-    const suffix = scope ? ":"+scope : direct ? ":telegram:direct:"+direct[1] : null;
-    if (suffix) {
-      matches = [...modelBySession.entries()]
-        .filter(([key]) => key.endsWith(suffix))
-        .map(([, value]) => value);
-    }
-  }
-  const recent = matches.filter(entry=>recentObservation(entry,45_000));
-  return recent.length === 1 ? recent[0].ref : "?";
+  const session = correlatedSession(event,ctx,ids);
+  const record = session && modelBySession.get(session);
+  return recentObservation(record,45_000) ? record.ref : "?";
 }
 
 function isServiceNotice(text) {
