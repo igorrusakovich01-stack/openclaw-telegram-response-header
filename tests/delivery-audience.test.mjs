@@ -650,3 +650,69 @@ test("private text report survives delivery with missing sender metadata only to
   const conflict = await h.on("message_sending",{...event,to:"-100123"},ctx);
   assert.doesNotMatch(conflict.content,/^5h:/u);
 });
+
+
+test("embedded local model call metadata survives group dispatch without llm hooks or usageState", async () => {
+  const h = harness();
+  await h.command("header",ownerTopicCommand("w on"));
+  const ctx = {channelId:"telegram",sessionKey:SESSION,runId:"local-run"};
+  const modelCall = {runId:"local-run",sessionKey:SESSION,callId:"call-1",provider:"local-provider",model:"local-27b"};
+  await h.on("model_call_started",modelCall,{});
+  await h.on("model_call_ended",{...modelCall,outcome:"completed"},{});
+  const first = await h.on("reply_payload_sending",{channel:"telegram",kind:"final",runId:"local-run",sessionKey:SESSION,payload:{text:"Answer"}},{channelId:"telegram"});
+  assert.match(first.payload.text,/^W:.*\n\nM:\*\*local-provider\/local-27b\*\*-\?\./u);
+  const native = await h.on("message_sending",{to:"-100123",threadId:17,content:"Answer"},ctx);
+  assert.match(native.content,/M:\*\*local-provider\/local-27b\*\*-\?\./u);
+  const nativeNoRun = await h.on("message_sending",{to:"-100123",threadId:17,content:"Answer"},{channelId:"telegram",conversationId:"-100123"});
+  assert.match(nativeNoRun.content,/M:\*\*local-provider\/local-27b\*\*-\?\./u);
+  const other = await h.on("message_sending",{content:"Answer",to:"-100123",threadId:18},{channelId:"telegram",runId:"local-run",sessionKey:SESSION.replace(/17$/u,"18")});
+  assert.equal(other,undefined);
+});
+
+test("model fallback overwrites failed attempt, ignores late old call and keeps exact run identity",async()=>{
+  const h=harness();
+  const ctx={channelId:"telegram",sessionKey:SESSION,runId:"fallback-run"};
+  const old={sessionKey:SESSION,runId:"fallback-run",callId:"old",provider:"openai",model:"gpt-6.2-sol"};
+  const next={...old,callId:"new",provider:"local",model:"qwen"};
+  await h.on("model_call_started",old,{});
+  await h.on("model_call_ended",{...old,outcome:"error"},{});
+  assert.equal(await h.on("message_sending",{content:"Answer"},ctx),undefined);
+  await h.on("model_call_started",next,{});
+  await h.on("model_call_ended",{...old,outcome:"completed"},{});
+  await h.on("model_call_ended",{...next,outcome:"completed"},{});
+  const r=await h.on("message_sending",{content:"Answer"},ctx);
+  assert.match(r.content,/^M:\*\*local\/qwen\*\*-\?\./u);
+  assert.equal(await h.on("message_sending",{content:"Answer"},{...ctx,runId:"unobserved"}),undefined);
+});
+
+test("resolved reasoning survives repeated delivery hooks without relying on a configured session effort",async()=>{
+  const h=harness();
+  const ctx={channelId:"telegram",sessionKey:SESSION,runId:"repeat"};
+  const e={channel:"telegram",kind:"final",runId:"repeat",sessionKey:SESSION,usageState:{resolvedRef:"openai/gpt-6.2-sol",reasoningEffort:"high"},payload:{text:"Answer"}};
+  const r=await h.on("reply_payload_sending",e,ctx);
+  const transformed=r.payload.text.replace(/\*\*/gu,"");
+  for(let i=0;i<2;i++){
+    const native=await h.on("message_sending",{content:transformed},{channelId:"telegram",sessionKey:SESSION});
+    assert.match(native.content,/^M:gpt\*\*\u200b-6\.2-sol\*\*-High\./u);
+  }
+  const exact=await h.on("message_sending",{content:"Answer"},ctx);
+  assert.match(exact.content,/^M:gpt\*\*\u200b-6\.2-sol\*\*-High\./u);
+  const next={runId:"next",provider:"openai",model:"gpt-6.2-sol",sessionKey:SESSION,callId:"new-call"};
+  await h.on("model_call_started",next,{});
+  const fresh=await h.on("message_sending",{content:transformed},{channelId:"telegram",sessionKey:SESSION});
+  assert.match(fresh.content,/^M:gpt\*\*\u200b-6\.2-sol\*\*-\?\./u);
+});
+
+test("skill learning notifications bypass both header hooks even with topic W enabled",async()=>{
+  const h=harness();
+  await h.command("header",ownerTopicCommand("w on"));
+  const ctx={channelId:"telegram",sessionKey:SESSION};
+  const notice='💾 Learned: updated \x60example-skill\x60 (updated guidance). Say "undo" to revert this skill change.';
+  const old="W:**73%**\n\n"+notice;
+  for(const content of [notice,old]){
+    const native=await h.on("message_sending",{content},ctx);
+    assert.equal(native?.content??content,notice);
+    const payload=await h.on("reply_payload_sending",{channel:"telegram",kind:"final",payload:{text:content}},ctx);
+    assert.equal(payload?.payload.text??content,notice);
+  }
+});
