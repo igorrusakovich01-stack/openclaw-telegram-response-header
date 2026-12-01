@@ -102,9 +102,64 @@ function normalizeThinking(value) {
   return Object.hasOwn(levels,key) ? levels[key] : "?";
 }
 
+function observationIdentity(event, ctx) {
+  const a = event?.sessionKey, b = ctx?.sessionKey;
+  const x = event?.runId, y = ctx?.runId;
+  if ((a && b && a !== b) || (x && y && x !== y)) return null;
+  return { sessionKey: a ?? b, runId: x ?? y };
+}
+
+function observedRef(event) {
+  if (typeof event?.resolvedRef === "string" && event.resolvedRef) return event.resolvedRef;
+  return typeof event?.provider === "string" && event.provider &&
+    typeof event?.model === "string" && event.model
+    ? event.provider + "/" + event.model : null;
+}
+
+// Record only host-observed model metadata, never a requested configuration
+// alias or the contents of a model request/response.
+function rememberModel(event, ctx, phase) {
+  const ids = observationIdentity(event, ctx);
+  const ref = observedRef(event);
+  if (!ids || !ids.runId || !ref) return;
+  const prior = modelByRun.get(ids.runId);
+  if (prior?.sessionKey && ids.sessionKey && prior.sessionKey !== ids.sessionKey) return;
+  if (phase === "ended" && prior?.callId && event.callId && prior.callId !== event.callId) return;
+  const sessionKey = ids.sessionKey ?? prior?.sessionKey;
+  if (phase === "error") {
+    if (prior?.callId && event.callId && prior.callId !== event.callId) return;
+    if (prior?.ref === ref) {
+      modelByRun.delete(ids.runId);
+      thinkingByRun.delete(ids.runId);
+      if (modelBySession.get(sessionKey)?.runId === ids.runId) modelBySession.delete(sessionKey);
+    }
+    return;
+  }
+  // An asynchronous end observation must not replace a more precise output
+  // reference for the same attempt.
+  if (phase === "ended" && prior?.phase === "output" && prior.ref !== ref) return;
+  const record = { ref, runId: ids.runId, sessionKey, phase,
+    callId: event.callId ?? (phase === "input" || phase === "started" ? undefined : prior?.callId),
+    ts: Date.now() };
+  modelByRun.set(ids.runId, record);
+  if (sessionKey) {
+    const current = modelBySession.get(sessionKey);
+    // A delayed completion from a different run cannot overwrite the most
+    // recently started run in a shared session.
+    if (!current || current.runId === ids.runId || phase === "input" || phase === "started" || phase === "reply") {
+      modelBySession.set(sessionKey, record);
+    }
+  }
+}
+
+function recentObservation(record, maxAge) {
+  return record && Date.now() - record.ts >= 0 && Date.now() - record.ts <= maxAge;
+}
+
 function rememberThinking(event) {
   if (!event.runId) return;
-  const ref = event.resolvedRef || (event.provider && event.model ? event.provider + "/" + event.model : null);
+  const ref = observedRef(event);
+  if (!ref) return;
   thinkingByRun.set(event.runId,{ref,level:normalizeThinking(event.reasoningEffort),ts:Date.now()});
 }
 
@@ -150,7 +205,7 @@ function rememberPrepared(event,ctx,text,runId,model,level) {
     return;
   }
   if (preparedThinking.size >= 2048 && !preparedThinking.has(key)) preparedThinking.delete(preparedThinking.keys().next().value);
-  preparedThinking.set(key,{runId,model,level,ts:Date.now()});
+  preparedThinking.set(key,{runId,model,level,ts:Date.now(),deliveries:0});
 }
 
 function consumePrepared(event,ctx) {
@@ -158,8 +213,16 @@ function consumePrepared(event,ctx) {
   const item = key && preparedThinking.get(key);
   if (!item) return null;
   if ((ctx?.runId && ctx.runId !== item.runId) || (event?.runId && event.runId !== item.runId)) return null;
-  preparedThinking.delete(key);
-  return !item.ambiguous && Date.now()-item.ts >= 0 && Date.now()-item.ts <= 5000 ? item : null;
+  if (item.ambiguous || !recentObservation(item,5000) || item.deliveries >= 3) return null;
+  const ids = observationIdentity(event,ctx);
+  if (!ids) return null;
+  const latest = modelBySession.get(ids.sessionKey);
+  if (!ids.runId && latest && latest.runId !== item.runId) return null;
+  // A native adapter can apply the sending hook more than once. Keep the
+  // trusted prepared line for a bounded number of exact matches, rather
+  // than discarding it on the first pass.
+  item.deliveries++;
+  return item;
 }
 
 const UNKNOWN_QUOTA = "W:**?%** ⬜⬜⬜⬜⬜ ~? ⚪";
@@ -566,67 +629,53 @@ function isPrivateReportRoute(event, ctx, ownerId) {
   return ids.length > 0 && ids.every(id=>id===owner);
 }
 
-function resolveActualModel(event, runId) {
-  const usage = event.usageState;
-
-  if (typeof usage?.resolvedRef === "string" && usage.resolvedRef) {
-    return usage.resolvedRef;
-  }
-
-  if (
-    typeof usage?.provider === "string" &&
-    usage.provider &&
-    typeof usage?.model === "string" &&
-    usage.model
-  ) {
-    return `${usage.provider}/${usage.model}`;
-  }
-
-  const remembered = runId
-    ? modelByRun.get(runId)
-    : undefined;
-
-  if (remembered) {
-    return `${remembered.provider}/${remembered.model}`;
-  }
-
+function resolveActualModel(event, runId, ctx) {
+  const ids = observationIdentity(event, ctx);
+  if (!ids) return "?";
+  const direct = observedRef(event.usageState);
+  if (direct) return direct;
+  const record = runId && modelByRun.get(runId);
+  if (recentObservation(record,RUN_RETENTION_MS) &&
+      (!ids.sessionKey || !record.sessionKey || ids.sessionKey === record.sessionKey)) return record.ref;
   return "?";
 }
 
-
-// Accept a model label only from runtime observations of this session.
-// The outbound message_sending hook lacks runId on some paths, so a bounded
-// observation from llm_output is the closest available reliable evidence.
+// Use the exact run when it is carried through the group dispatch path.
+// Only older native adapters lacking runId may use a unique recent
+// observation from the exact session or unambiguous chat/thread route.
 function resolveSessionModel(ctx, event) {
-  const sessionKey = ctx?.sessionKey;
-  if (ctx?.runId && event?.runId && ctx.runId !== event.runId) return "?";
-  const runId = ctx?.runId ?? event?.runId;
+  const ids = observationIdentity(event, ctx);
+  if (!ids) return "?";
+  const {sessionKey,runId} = ids;
+  if (runId) {
+    const record = modelByRun.get(runId);
+    if (recentObservation(record,RUN_RETENTION_MS) &&
+        (!sessionKey || !record.sessionKey || sessionKey === record.sessionKey)) return record.ref;
+    return "?";
+  }
   let matches = [];
   if (typeof sessionKey === "string" && sessionKey) {
     const observed = modelBySession.get(sessionKey);
     if (observed) matches = [observed];
   } else {
-    // Telegram's native outbound adapter sometimes omits the session key.
-    // Match its exact chat/thread target; refuse ambiguous agent matches.
+    const scope = topicForReply(event,ctx);
     const chat = String(ctx?.conversationId ?? event?.to ?? "");
-    const thread = event?.threadId;
-    const suffix = /^\d+$/.test(chat)
-      ? `:telegram:direct:${chat}`
-      : /^-\d+$/.test(chat)
-        ? `:telegram:group:${chat}${thread != null ? `:topic:${thread}` : ""}`
-        : null;
+    const direct = /^(?:telegram:)?(\d+)$/u.exec(chat);
+    const suffix = scope ? ":"+scope : direct ? ":telegram:direct:"+direct[1] : null;
     if (suffix) {
       matches = [...modelBySession.entries()]
         .filter(([key]) => key.endsWith(suffix))
         .map(([, value]) => value);
     }
   }
-  const recent = matches.filter((entry) =>
-    Date.now() - entry.ts >= 0 &&
-    Date.now() - entry.ts <= 45_000 &&
-    (!runId || !entry.runId || entry.runId === runId)
-  );
+  const recent = matches.filter(entry=>recentObservation(entry,45_000));
   return recent.length === 1 ? recent[0].ref : "?";
+}
+
+function isServiceNotice(text) {
+  const body = stripAnswerHeader(text).trimStart();
+  return /^↪️\s*Model Fallback/u.test(body) ||
+    /^💾 Learned: (?:created|updated|archived) \x60[^\x60\r\n]+\x60[\s\S]*\. Say "undo" to revert this skill change\.$/u.test(body.trim());
 }
 
 // For /header, the Telegram adapter's sender and topic are the scope.
@@ -752,40 +801,14 @@ export default definePluginEntry({
     // Only metadata is retained, never the prompt or conversation history.
     api.on("llm_input", (event, ctx) => {
       if (event.runId) thinkingByRun.delete(event.runId);
-      const key = ctx?.sessionKey;
-      if (
-        typeof key === "string" && key &&
-        typeof event.provider === "string" && event.provider &&
-        typeof event.model === "string" && event.model
-      ) {
-        modelBySession.set(key, {
-          ref: `${event.provider}/${event.model}`,
-          runId: event.runId,
-          ts: Date.now(),
-        });
-      }
+      rememberModel(event,ctx,"input");
       cleanupMaps();
     });
 
-    // Once the model call completes, its resolved runtime reference takes
-    // precedence over the model selected at the start of the attempt.
-    // Optional factual model observation from the Codex/embedded harness.
-    // OpenClaw requires explicit hooks.allowConversationAccess=true for this
-    // hook; the plugin discards all prompt, history and assistant text fields.
     api.on("llm_output", (event, ctx) => {
-      rememberThinking(event);
-      const key = ctx?.sessionKey;
-      const ref = typeof event.resolvedRef === "string" && event.resolvedRef
-        ? event.resolvedRef
-        : event.provider && event.model
-          ? `${event.provider}/${event.model}`
-          : undefined;
-      if (typeof key === "string" && key && ref) {
-        modelBySession.set(key, {
-          ref,
-          runId: event.runId,
-          ts: Date.now(),
-        });
+      if (observationIdentity(event,ctx)) {
+        rememberModel(event,ctx,"output");
+        rememberThinking(event);
       }
       cleanupMaps();
     });
@@ -809,7 +832,10 @@ export default definePluginEntry({
           (authenticatedOwnerCommand || owner || (!ctx?.senderId && !event?.senderId))) &&
         isQuotaReport(content)) return;
       // Provider status/fallback notices are not model-generated answers.
-      if (/^\s*↪️\s*Model Fallback/u.test(content)) return;
+      if (isServiceNotice(content)) {
+        const body = stripAnswerHeader(content).trimStart();
+        return body === content ? undefined : { content: body };
+      }
       const prepared = consumePrepared(event,ctx);
       const header = await renderTopicReplyHeader({
         api, event, ctx, store: topicHeaderStore,
@@ -827,32 +853,16 @@ export default definePluginEntry({
     // The first streamed Telegram block may be delivered before the
     // model_call_ended hook fires. Capture the active model early; the latest
     // model_call_started event wins if the runtime falls back.
-    api.on("model_call_started", (event) => {
+    api.on("model_call_started", (event, ctx) => {
       if (event.runId) thinkingByRun.delete(event.runId);
-      if (event.runId && event.provider && event.model) {
-        modelByRun.set(event.runId, {
-          provider: event.provider,
-          model: event.model,
-          ts: Date.now(),
-        });
-      }
+      rememberModel(event,ctx,"started");
       cleanupMaps();
     });
 
-    api.on("model_call_ended", (event) => {
-      if (
-        event.outcome === "completed" &&
-        event.runId &&
-        event.provider &&
-        event.model
-      ) {
-        modelByRun.set(event.runId, {
-          provider: event.provider,
-          model: event.model,
-          ts: Date.now(),
-        });
+    api.on("model_call_ended", (event, ctx) => {
+      if (event.outcome === "completed" || event.outcome === "error") {
+        rememberModel(event,ctx,event.outcome === "completed" ? "ended" : "error");
       }
-
       cleanupMaps();
     });
 
@@ -876,7 +886,7 @@ export default definePluginEntry({
         return;
       }
 
-      if (isHeaderCommandReply(event.payload.text)) {
+      if (isHeaderCommandReply(event.payload.text) || isServiceNotice(event.payload.text)) {
         const body = stripAnswerHeader(event.payload.text).trimStart();
         return body === event.payload.text ? undefined : { payload: { ...event.payload, text: body } };
       }
@@ -912,8 +922,14 @@ export default definePluginEntry({
         return;
       }
 
-      const model = resolveActualModel(event, runId);
+      const model = resolveActualModel(event, runId, ctx);
       const level = thinkingForReply(event,runId,model);
+      if (observedRef(event.usageState) && model !== "?") {
+        rememberModel({resolvedRef:model,runId,sessionKey:event.sessionKey},ctx,"reply");
+        if (normalizeThinking(event.usageState?.reasoningEffort) !== "?") {
+          rememberThinking({resolvedRef:model,runId,reasoningEffort:event.usageState.reasoningEffort});
+        }
+      }
       const header = await renderTopicReplyHeader({
         api, event, ctx, store: topicHeaderStore,
         modelLine: () => model !== "?" ? modelLineWithVersion(model,true,api,level) : "",
