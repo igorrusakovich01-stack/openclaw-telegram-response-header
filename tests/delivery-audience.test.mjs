@@ -565,7 +565,9 @@ test("topic W toggles all quota lines; both hooks replace old multi-window heade
   assert.match(payload.payload.text,/^5h:.*\nW:.*\nQ\[monthly\]:.*\n\nM:.*\n\nAnswer$/u);
   await h.command("header",ownerTopicCommand("w off"));
   const off = await h.on("message_sending",{metadata:{channel:"telegram"},content:old},ctx);
-  assert.equal(off.content,"Answer");
+  // W is disabled, but M remains enabled and this exact run has observed model metadata.
+  assert.match(off.content,/^M:\*\*demo-model\*\*-\?\. \*\*Upd\*\* .*?\n\nAnswer$/u);
+  assert.doesNotMatch(off.content,/^5h:/u);
 });
 
 test("spoofed multi-window report cannot bypass a disabled group quota", async () => {
@@ -695,6 +697,8 @@ test("resolved reasoning survives repeated delivery hooks without relying on a c
     const native=await h.on("message_sending",{content:transformed},{channelId:"telegram",sessionKey:SESSION});
     assert.match(native.content,/^M:gpt\*\*\u200b-6\.2-sol\*\*-High\./u);
   }
+  const routed=await h.on("message_sending",{content:transformed,to:"-100123",threadId:17},{channelId:"telegram",conversationId:"-100123"});
+  assert.match(routed.content,/^M:gpt\*\*\u200b-6\.2-sol\*\*-High\./u);
   const exact=await h.on("message_sending",{content:"Answer"},ctx);
   assert.match(exact.content,/^M:gpt\*\*\u200b-6\.2-sol\*\*-High\./u);
   const next={runId:"next",provider:"openai",model:"gpt-6.2-sol",sessionKey:SESSION,callId:"new-call"};
