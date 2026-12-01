@@ -160,7 +160,12 @@ function rememberThinking(event) {
   if (!event.runId) return;
   const ref = observedRef(event);
   if (!ref) return;
-  thinkingByRun.set(event.runId,{ref,level:normalizeThinking(event.reasoningEffort),ts:Date.now()});
+  const level = normalizeThinking(event.reasoningEffort);
+  const old = thinkingByRun.get(event.runId);
+  // A later hook without effort metadata cannot erase a known effort for
+  // the same observed model/attempt. Starting a new call clears the entry.
+  if (level === "?" && old?.ref === ref && recentObservation(old,RUN_RETENTION_MS)) return;
+  thinkingByRun.set(event.runId,{ref,level,ts:Date.now()});
 }
 
 function thinkingForReply(event, runId, model) {
@@ -658,19 +663,19 @@ function correlatedSession(event,ctx,ids) {
   return keys.length === 1 ? keys[0] : null;
 }
 
-function resolveSessionModel(ctx, event) {
+function resolveSessionObservation(ctx, event) {
   const ids = observationIdentity(event, ctx);
-  if (!ids) return "?";
+  if (!ids) return null;
   const {sessionKey,runId} = ids;
   if (runId) {
     const record = modelByRun.get(runId);
     if (recentObservation(record,RUN_RETENTION_MS) &&
-        (!sessionKey || !record.sessionKey || sessionKey === record.sessionKey)) return record.ref;
-    return "?";
+        (!sessionKey || !record.sessionKey || sessionKey === record.sessionKey)) return record;
+    return null;
   }
   const session = correlatedSession(event,ctx,ids);
   const record = session && modelBySession.get(session);
-  return recentObservation(record,45_000) ? record.ref : "?";
+  return recentObservation(record,45_000) ? record : null;
 }
 
 function isServiceNotice(text) {
@@ -712,7 +717,14 @@ function isHeaderCommandReply(text) {
     /^Analytics delivery failed: (?:Groups & Projects|Topics & Trends)(?:, Topics & Trends)?\. Try again later\.$/u.test(body);
 }
 
-async function renderTopicReplyHeader({ api, event, ctx, store, modelLine }) {
+// The quota block describes the OpenAI subscriptions, not unrelated
+// providers. A known non-OpenAI route never displays those quotas.
+// Unknown group routes preserve the explicit per-topic preference.
+function quotaMatchesModel(model) {
+  return model === "?" || /^(?:openai|openai-codex|codex)\//u.test(model);
+}
+
+async function renderTopicReplyHeader({ api, event, ctx, store, modelLine, model }) {
   const scope = topicForReply(event, ctx);
   let settings;
   if (scope) {
@@ -725,11 +737,13 @@ async function renderTopicReplyHeader({ api, event, ctx, store, modelLine }) {
   } else {
     // Unknown topic routes must not inherit another topic's preferences.
     const session = String(ctx?.sessionKey ?? event?.sessionKey ?? "");
-    settings = /:telegram:direct:[0-9]+$/u.test(session) ? DEFAULT_LINES : NO_LINES;
+    const privateOwner = isPrivateReportRoute(event,ctx,api.pluginConfig?.ownerTelegramId);
+    settings = privateOwner ? {w:true,m:true} :
+      /:telegram:direct:[0-9]+$/u.test(session) ? DEFAULT_LINES : NO_LINES;
   }
   const lines = [];
   // W is a shared, opt-in topic display, not a per-sender entitlement.
-  if (scope && settings.w) lines.push(await readUsageHeader(api));
+  if (settings.w && quotaMatchesModel(model)) lines.push(await readUsageHeader(api));
   if (settings.m) { const model = modelLine(); if (model) lines.push(model); }
   return lines.join("\n\n");
 }
@@ -838,13 +852,14 @@ export default definePluginEntry({
         return body === content ? undefined : { content: body };
       }
       const prepared = consumePrepared(event,ctx);
+      const observation = resolveSessionObservation(ctx,event);
+      const observed = prepared?.model ?? observation?.ref ?? "?";
+      const runId = prepared?.runId ?? observation?.runId ?? ctx?.runId ?? event?.runId;
+      const knownLevel = thinkingForReply(event,runId,observed);
+      const level = knownLevel !== "?" ? knownLevel : prepared?.level ?? "?";
       const header = await renderTopicReplyHeader({
-        api, event, ctx, store: topicHeaderStore,
-        modelLine: () => {
-          const observed = prepared?.model ?? resolveSessionModel(ctx, event);
-          const level = prepared?.level ?? thinkingForReply(event, ctx?.runId ?? event?.runId, observed);
-          return observed !== "?" ? modelLineWithVersion(observed, true, api, level) : "";
-        },
+        api, event, ctx, store: topicHeaderStore, model:observed,
+        modelLine: () => observed !== "?" ? modelLineWithVersion(observed,true,api,level) : "",
       });
       const body = stripAnswerHeader(content).trimStart();
       const finalText = header ? header + "\n\n" + body : body;
@@ -932,7 +947,7 @@ export default definePluginEntry({
         }
       }
       const header = await renderTopicReplyHeader({
-        api, event, ctx, store: topicHeaderStore,
+        api, event, ctx, store: topicHeaderStore, model,
         modelLine: () => model !== "?" ? modelLineWithVersion(model,true,api,level) : "",
       });
 
