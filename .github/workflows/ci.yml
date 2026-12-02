@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        openclaw: ["2026.10.4", "2026.10.7", "2026.10.9", "latest"]
+        openclaw: ["2026.10.4", "2026.10.7", "2026.10.9", "2026.11.10", "latest"]
     runs-on: ubuntu-26.04
     env:
       OPENCLAW_VERSION: ${{ matrix.openclaw }}
@@ -55,9 +55,16 @@ jobs:
           if [[ "$OPENCLAW_VERSION" != latest ]]; then
             openclaw --version | grep -F "$OPENCLAW_VERSION"
           fi
-      - name: Install, enable and inspect local plugin
+      - name: Install local plugin
+        run: openclaw plugins install --link "$GITHUB_WORKSPACE/plugin" --force --accept-capabilities
+      - name: Enable local plugin
+        run: openclaw plugins enable telegram-response-header --accept-capabilities
+      - name: Inspect local plugin
         run: |
-          openclaw plugins install --link "$GITHUB_WORKSPACE/plugin" --force --accept-capabilities
-          openclaw plugins enable telegram-response-header --accept-capabilities
           openclaw plugins inspect telegram-response-header --runtime --json > /tmp/telegram-header-inspect.json
           node -e 'const r=require("/tmp/telegram-header-inspect.json"); const p=r.plugin; if(!p || p.id!=="telegram-response-header" || p.enabled!==true || p.version!==require("./plugin/package.json").version) process.exit(1);'
+      - name: Inspect registry on failure (read only)
+        if: failure()
+        run: |
+          openclaw plugins doctor || true
+          openclaw plugins inspect telegram-response-header --runtime --json || true
